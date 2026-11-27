@@ -427,6 +427,35 @@ namespace myslam::domain
     };
 
     /**
+     * @brief 在线回环检测参数
+     *
+     * 归入领域层而不是 @c frontend：这些是「要不要闭环、门限多严」的决策，
+     * 与用哪种描述子无关。编排层把它们映射到 @c frontend::LoopDetectorConfig。
+     *
+     * 默认关闭：回环要在每个关键帧上多做一次 ORB 提取与检索，而它是否需要
+     * 取决于场景是否真的重访——单程序列上开了只会白白增加耗时。
+     */
+    struct LoopClosureConfig
+    {
+        /// 是否在线检测回环并把验证通过的约束写进位姿图
+        bool enabled{false};
+        /// 每帧 ORB 特征数上限
+        int featuresPerFrame{2000};
+        /// 候选预筛半径 (m)：以 VIO 估计位置为中心
+        double searchRadiusMeters{22.0};
+        /// 时间隔断 (s)：短于此间隔的两帧不算回环（那是正常共视）
+        double minTimeGapSeconds{60.0};
+        /// PnP 内点数下限
+        int minInliers{15};
+        /// PnP 重投影误差上限（像素）
+        double maxReprojectionPx{6.0};
+        /// 单个关键帧最多采纳的回环约束数
+        int maxConstraints{1};
+        /// 索引保留的关键帧上限（超限淘汰最早的条目，防止内存随序列无限增长）
+        int maxIndexedKeyframes{20000};
+    };
+
+    /**
      * @brief 一次运行的完整算法配置
      */
     struct PipelineConfig
@@ -438,6 +467,7 @@ namespace myslam::domain
         EstimatorConfig estimator{};
         HealthConfig health{};
         MapConfig map{};
+        LoopClosureConfig loopClosure{};
 
         /// 由重力方向的消融初始姿态
         [[nodiscard]] Pose ablationInitialPose() const noexcept

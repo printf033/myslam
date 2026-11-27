@@ -214,6 +214,44 @@ vio = { lostGraceSecond = 1.0 }
     }
 
     /**
+     * @brief 在线回环：开关与门限可配置，默认关闭
+     *
+     * 默认关闭是重要行为：开着它会在每个关键帧上多提一次 ORB，单程序列
+     * 上只会白白增加耗时。键必须进白名单，否则用户写了也不生效。
+     */
+    void checkLoopClosureSection()
+    {
+        const auto path = writeLua("loop-section", R"(
+vio = {
+    loopClosureEnabled = true,
+    loopFeaturesPerFrame = 1200,
+    loopSearchRadiusMeters = 15.5,
+    loopMinTimeGapSeconds = 30.0,
+    loopMinInliers = 20,
+    loopMaxReprojectionPx = 4.5,
+    loopMaxConstraints = 2,
+}
+)");
+
+        myslam::config::ProjectConfig config;
+        const auto report = loadFrom(path, config);
+        std::filesystem::remove(path);
+
+        expectTrue(succeeded(report), "在线回环分组可以解析");
+        expectTrue(config.vio.loopClosure.enabled, "vio.loopClosureEnabled 覆盖生效");
+        expectTrue(config.vio.loopClosure.featuresPerFrame == 1200, "vio.loopFeaturesPerFrame 覆盖生效");
+        expectNear(config.vio.loopClosure.searchRadiusMeters, 15.5, "vio.loopSearchRadiusMeters 覆盖生效");
+        expectNear(config.vio.loopClosure.minTimeGapSeconds, 30.0, "vio.loopMinTimeGapSeconds 覆盖生效");
+        expectTrue(config.vio.loopClosure.minInliers == 20, "vio.loopMinInliers 覆盖生效");
+        expectNear(config.vio.loopClosure.maxReprojectionPx, 4.5, "vio.loopMaxReprojectionPx 覆盖生效");
+        expectTrue(config.vio.loopClosure.maxConstraints == 2, "vio.loopMaxConstraints 覆盖生效");
+
+        // 默认关闭：不写任何 loop 键时必须是 off
+        myslam::domain::PipelineConfig defaults;
+        expectTrue(!defaults.loopClosure.enabled, "在线回环默认关闭");
+    }
+
+    /**
      * @brief χ² 短路比例：可配置、越界钳位
      *
      * 这个字段是性能旋钮而非精度旋钮，所以必须能从配置里调——它的默认值
@@ -1297,6 +1335,7 @@ int main()
 
     checkOverrides();
     checkMapSection();
+    checkLoopClosureSection();
     checkChi2ShortCircuit();
     checkImuRateDerivation();
     checkClampingAndTypes();

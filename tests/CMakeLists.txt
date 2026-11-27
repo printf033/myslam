@@ -82,6 +82,18 @@ add_test(NAME myslam_pose_graph_test COMMAND myslam_pose_graph_test)
 # 没有可用的 include 路径，测试会在编译期失败，把「缺少 OpenCV」伪装成
 # 「测试失败」。``myslam::frontend_cv`` 是 INTERFACE 库，无条件存在，
 # 因此不能用它做判据。
+# 回环：约束构建、相对性（对整体刚体变换不变）与地图世代。
+# 它同时需要 OpenCV（检测器）与 gtsam（位姿图），因此链接 myslam::replay，
+# 并跟随数据集工具的开关（没有 OpenCV 时无法构建）。
+if(MYSLAM_BUILD_DATASET_TOOLS)
+    add_executable(myslam_loop_closure_test test_loop_closure.cpp)
+    target_link_libraries(myslam_loop_closure_test PRIVATE
+        myslam::replay
+        myslam::myslam_sanitized
+    )
+    add_test(NAME myslam_loop_closure_test COMMAND myslam_loop_closure_test)
+endif()
+
 if(MYSLAM_BUILD_DATASET_TOOLS)
     add_executable(myslam_dynamic_init_test test_dynamic_init.cpp)
     target_link_libraries(myslam_dynamic_init_test PRIVATE

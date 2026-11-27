@@ -21,12 +21,85 @@
 #include <format>
 #include <fstream>
 #include <numbers>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace myslam::app
 {
+
+    /**
+     * @brief 按 TUM 格式写一行轨迹（timestamp tx ty tz qx qy qz qw）
+     *
+     * 回放器与离线回环示例共用同一份格式：两处各写一遍列序，其中一处改动
+     * 而另一处不改，会让两份轨迹文件在评估时静默错位——解析器仍能读出
+     * 数值，只是把姿态读成了位置。
+     */
+    inline void writeTumLine(std::ostream &out, double timestamp, const domain::Pose &pose)
+    {
+        const domain::Vec3 &t = pose.position;
+        const Eigen::Quaterniond &q = pose.orientation;
+        out << timestamp << " " << t.x() << " " << t.y() << " " << t.z() << " " << q.x() << " " << q.y() << " " << q.z()
+            << " " << q.w() << "\n";
+    }
+
+    /// 一段轨迹（按弧长均分后的一圈）的质心与路径统计
+    struct LapStats
+    {
+        domain::Vec3 centroid = domain::Vec3::Zero();
+        double pathLength{0.0};
+        std::size_t count{0};
+    };
+
+    /**
+     * @brief 按弧长均分，把轨迹切成 @p count 段
+     *
+     * 用于「三圈重访」这类序列：各圈质心之间的偏移是闭环是否把它拉回来的
+     * 直接证据。按弧长而不是按帧数切分，是因为关键帧在停留处会变密。
+     */
+    [[nodiscard]] inline std::vector<LapStats> splitByArcLength(const std::vector<domain::Pose> &poses, int count)
+    {
+        std::vector<LapStats> stats(static_cast<std::size_t>(count > 0 ? count : 0));
+        if (poses.size() < 2 || count <= 0)
+        {
+            return stats;
+        }
+        std::vector<double> cumulative(poses.size(), 0.0);
+        for (std::size_t i = 1; i < poses.size(); ++i)
+        {
+            cumulative[i] = cumulative[i - 1] + (poses[i].position - poses[i - 1].position).norm();
+        }
+        const double total = cumulative.back();
+        if (!(total > 0.0))
+        {
+            return stats;
+        }
+        int bucket = 0;
+        for (std::size_t i = 0; i < poses.size(); ++i)
+        {
+            while (bucket + 1 < count &&
+                   cumulative[i] >= total * static_cast<double>(bucket + 1) / static_cast<double>(count))
+            {
+                ++bucket;
+            }
+            LapStats &lap = stats[static_cast<std::size_t>(bucket)];
+            lap.centroid += poses[i].position;
+            ++lap.count;
+            if (i > 0)
+            {
+                lap.pathLength += cumulative[i] - cumulative[i - 1];
+            }
+        }
+        for (LapStats &lap : stats)
+        {
+            if (lap.count > 0)
+            {
+                lap.centroid /= static_cast<double>(lap.count);
+            }
+        }
+        return stats;
+    }
 
     /// 轨迹中的一个采样点
     struct TrackSample
@@ -184,20 +257,20 @@ namespace myslam::app
             return std::nullopt;
         }
 
-        // 每个位姿一行（@c Eigen::umeyama 的输入约定）。原先手写的版本
-        // （去均值 → Σ → SVD → det 修正）在 @c evaluateAte 里又抄了一遍，
-        // 两处必须同步修改；改用 Eigen 的实现后只剩这一个入口。
-        Eigen::MatrixXd from(static_cast<Eigen::Index>(n), 3);
-        Eigen::MatrixXd to(static_cast<Eigen::Index>(n), 3);
+        // @c Eigen::umeyama 的约定：输入是 m×n（m 维、每列一个点），返回
+        // (m+1)×(m+1) 齐次变换。按行喂点会让它把点数当成维度：返回 n×n
+        // 矩阵，n 大时数值全错，n 小时越界崩溃（NDEBUG 下直接段错误）。
+        Eigen::MatrixXd from(3, static_cast<Eigen::Index>(n));
+        Eigen::MatrixXd to(3, static_cast<Eigen::Index>(n));
         for (std::size_t i = 0; i < n; ++i)
         {
-            const auto row = static_cast<Eigen::Index>(i);
-            from.row(row) = estimated[i].transpose();
-            to.row(row) = reference[i].transpose();
+            const auto col = static_cast<Eigen::Index>(i);
+            from.col(col) = estimated[i];
+            to.col(col) = reference[i];
         }
 
-        const Eigen::Matrix4d transform = Eigen::umeyama(from, to, /*with_scaling=*/false);
-        if (!transform.allFinite())
+        const Eigen::MatrixXd transform = Eigen::umeyama(from, to, /*with_scaling=*/false);
+        if (transform.rows() != 4 || transform.cols() != 4 || !transform.allFinite())
         {
             return std::nullopt;
         }

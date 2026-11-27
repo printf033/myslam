@@ -486,5 +486,15 @@ int main(int argc, char **argv)
     {
         mylog::info("关键帧轨迹已写入: {}", runConfig.outputTum.string());
     }
+    if (report.loopsAccepted > 0 || report.loopEdgesRejected > 0 || report.correctedTrajectory)
+    {
+        mylog::info("回环：采纳 {} 条闭环，写入失败 {} 条，位姿图修正 {} 次（优化累计 {:.2f} s）{}",
+                    report.loopsAccepted, report.loopEdgesRejected, report.loopsCorrected, report.loopOptimizeSeconds,
+                    report.correctedTrajectory ? "，轨迹已用修正后位姿重写" : "");
+        if (report.loopIndexEvicted > 0)
+        {
+            mylog::warn("回环：索引超过上限，淘汰最早的 {} 帧（更早历史不再参与检索）", report.loopIndexEvicted);
+        }
+    }
     return report.initialized ? 0 : 1;
 }

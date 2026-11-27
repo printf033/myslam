@@ -14,6 +14,14 @@
  * 现在它是纯逻辑组件：输入 IMU 样本与相机时刻，输出带 @c dt 的切片。
  * 领域层不碰 I/O，因此可以在单元测试里精确断言每一条样本的消费区间。
  *
+ * @par 调用方契约：缓冲必须覆盖对齐时刻
+ *
+ * @c advanceTo() 截断到 @c alignedTimeOf(cameraTime)。调用方在推送样本时，
+ * 上界必须取 @c alignedTimeOf(cameraTime) 而不是原始 @c cameraTime：
+ * @c offset > 0 时对齐时刻早于相机时刻，只推到 @c cameraTime 会让缓冲前沿
+ * 永远落后于截断点；@c offset < 0 时对齐时刻晚于相机时刻，缓冲根本到不了
+ * 截断点，两侧都会静默丢积分。
+ *
  * @par 零阶保持约定
  *
  * 样本 k 的测量代表区间 @c [t_k, t_{k+1})。积分在相机时刻处截断，跨边界
@@ -75,6 +83,14 @@ namespace myslam::domain
         void setTimeOffset(double seconds) noexcept { timeOffsetSeconds_ = seconds; }
 
         /**
+         * @brief 原始相机时刻到同步域（已扣偏移）的换算
+         *
+         * 调用方决定推送多少 IMU 样本时必须以它为上界，见文件头「调用方契约」。
+         * 换算只在这里定义一次：调用方自己减偏移会漏掉某条路径。
+         */
+        [[nodiscard]] double alignedTimeOf(double cameraTime) const noexcept { return cameraTime - timeOffsetSeconds_; }
+
+        /**
          * @brief 推入一条 IMU 样本
          *
          * 时间戳非严格递增的样本被丢弃并计数：把它们插回序列会伪造顺序，
@@ -109,7 +125,7 @@ namespace myslam::domain
         SyncResult advanceTo(double cameraTime)
         {
             SyncResult result;
-            result.alignedCameraTime = cameraTime - timeOffsetSeconds_;
+            result.alignedCameraTime = alignedTimeOf(cameraTime);
             const double target = result.alignedCameraTime;
 
             while (!buffer_.empty())

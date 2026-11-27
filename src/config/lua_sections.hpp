@@ -131,7 +131,15 @@ namespace myslam::config
                               "poseGraphEnabled",
                               "poseGraphOptimizeInterval",
                               "lostGraceSeconds",
-                              "placeRecognitionCandidates"});
+                              "placeRecognitionCandidates",
+                              "loopClosureEnabled",
+                              "loopFeaturesPerFrame",
+                              "loopSearchRadiusMeters",
+                              "loopMinTimeGapSeconds",
+                              "loopMinInliers",
+                              "loopMaxReprojectionPx",
+                              "loopMaxConstraints",
+                              "loopMaxIndexedKeyframes"});
 
             bool valid = true;
             fieldTypeErrors() = 0;
@@ -336,6 +344,18 @@ namespace myslam::config
             // 位置识别的候选数：目前没有实现消费它，但摘要会打印这个值。
             // 打印一个改不了的参数比不打印更糟——用户会以为调它有用。
             loadInteger(L, idx, kSection, "placeRecognitionCandidates", 0, 100, cfg.map.placeRecognitionCandidates);
+
+            // 在线回环：检测器在每个关键帧上索引用外观，验证通过的约束写回位姿图。
+            // 默认关闭（见 LoopClosureConfig 注释），门限与离线示例共用同一套语义。
+            loadBool(L, idx, kSection, "loopClosureEnabled", cfg.loopClosure.enabled);
+            loadInteger(L, idx, kSection, "loopFeaturesPerFrame", 100, 20'000, cfg.loopClosure.featuresPerFrame);
+            loadDouble(L, idx, kSection, "loopSearchRadiusMeters", 1.0, 200.0, cfg.loopClosure.searchRadiusMeters);
+            loadDouble(L, idx, kSection, "loopMinTimeGapSeconds", 0.0, 3'600.0, cfg.loopClosure.minTimeGapSeconds);
+            loadInteger(L, idx, kSection, "loopMinInliers", 6, 10'000, cfg.loopClosure.minInliers);
+            loadDouble(L, idx, kSection, "loopMaxReprojectionPx", 0.5, 50.0, cfg.loopClosure.maxReprojectionPx);
+            loadInteger(L, idx, kSection, "loopMaxConstraints", 1, 20, cfg.loopClosure.maxConstraints);
+            loadInteger(L, idx, kSection, "loopMaxIndexedKeyframes", 100, 1'000'000,
+                        cfg.loopClosure.maxIndexedKeyframes);
 
             // 初始状态先验：位姿/速度/零偏的标准差。这三个字段一度只在
             // checkUnknownKeys 的白名单里、却没有对应的解析调用——用户在

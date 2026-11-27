@@ -562,6 +562,12 @@ int main(int argc, char **argv)
     {
         std::printf("流水线重建 %zu 次（段边界接续，段内独立累积漂移）\n", report.resets);
     }
+    if (report.loopsAccepted > 0 || report.loopEdgesRejected > 0 || report.correctedTrajectory)
+    {
+        std::printf("回环：采纳 %zu 条，写入失败 %zu 条，位姿图修正 %zu 次（优化 %.2f s）%s\n", report.loopsAccepted,
+                    report.loopEdgesRejected, report.loopsCorrected, report.loopOptimizeSeconds,
+                    report.correctedTrajectory ? "，轨迹已用修正后位姿重写" : "");
+    }
 
     // ---------------------------------------------------------------------
     // ATE：读回轨迹，与真值做 SE(3) 对齐后统计误差

@@ -195,6 +195,20 @@ namespace myslam::dataset
         std::size_t segments{0};
         /// 各段关键帧数之和与跨段累积的关键帧列表不一致时，以本字段为准
         std::size_t trajectorySamples{0};
+        /// 在线回环：通过几何验证并写入位姿图的约束数
+        std::size_t loopsAccepted{0};
+        /// 在线回环触发位姿图修正（至少一次 optimize 改写历史位姿）的次数
+        std::size_t loopsCorrected{0};
+        /// 回放结束时导出的轨迹是否已用位姿图修正后的位姿覆写
+        bool correctedTrajectory{false};
+        /// 被位姿图拒绝的回环边数（跨地图或重复边）
+        std::size_t loopEdgesRejected{0};
+        /// 位姿图优化次数（每次采纳闭环后一轮）
+        std::size_t loopOptimizations{0};
+        /// 位姿图优化累计耗时 (s)：覆盖全历史，是长序列上的主要开销
+        double loopOptimizeSeconds{0.0};
+        /// 因索引上限被淘汰的历史关键帧数（> 0 表示更早历史已不可检索）
+        std::size_t loopIndexEvicted{0};
     };
 
 } // namespace myslam::dataset

@@ -142,6 +142,17 @@ vio = {
     recoveryPoseSigma = 0.1,
     recoveryVelSigma = 0.2,
     recoveryBiasSigma = 0.1,
+
+    -- 在线回环：TUM 单程序列通常不足以形成时间隔断后的重访，默认关闭。
+    -- 需要验证回环链路时，把 enabled 打开并把时间隔断/搜索半径调小。
+    loopClosureEnabled = false,
+    loopFeaturesPerFrame = 2000,
+    loopSearchRadiusMeters = 22.0,
+    loopMinTimeGapSeconds = 60.0,
+    loopMinInliers = 15,
+    loopMaxReprojectionPx = 6.0,
+    loopMaxConstraints = 1,
+    loopMaxIndexedKeyframes = 20000, -- 索引保留上限：超限淘汰最早条目（约 130KB/帧）
 }
 
 -- =============================================================================

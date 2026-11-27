@@ -36,12 +36,14 @@
  */
 
 #include "domain/camera_model.hpp"
+#include "domain/config.hpp"
 #include "domain/types.hpp"
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <deque>
 #include <map>
 #include <numbers>
 #include <opencv2/calib3d.hpp>
@@ -90,7 +92,29 @@ namespace myslam::frontend
         /// 回环边的平移/旋转标准差：由 PnP 内点数推
         double loopTranslationSigma{0.35};
         double loopRotationSigma{0.02};
+        /// 索引保留的关键帧上限。超限时淘汰最早的条目：描述子随序列线性
+        /// 增长，不设边界的长序列会把内存吃光。淘汰只影响召回（更早的
+        /// 历史不再参与检索），不影响已采纳约束的正确性。
+        int maxIndexedKeyframes{20000};
     };
+
+    /**
+     * @brief 由领域层配置构造检测器配置
+     *
+     * 在线回放与离线示例都必须走这里：两处各写一遍映射会在门限语义上慢慢
+     * 分叉，而分叉不会让任何断言失败（离线能召回、在线却召回不到）。
+     */
+    [[nodiscard]] inline LoopDetectorConfig makeLoopDetectorConfig(const domain::LoopClosureConfig &config)
+    {
+        LoopDetectorConfig out;
+        out.featuresPerFrame = config.featuresPerFrame;
+        out.searchRadiusMeters = config.searchRadiusMeters;
+        out.minTimeGapSeconds = config.minTimeGapSeconds;
+        out.minInliers = config.minInliers;
+        out.maxReprojectionPx = config.maxReprojectionPx;
+        out.maxIndexedKeyframes = config.maxIndexedKeyframes;
+        return out;
+    }
 
     /**
      * @brief 一条通过几何验证的回环约束
@@ -177,6 +201,13 @@ namespace myslam::frontend
 
             const std::size_t mapPointCount = triangulateWithLast(entry);
             entries_.push_back(std::move(entry));
+            // 淘汰最早的关键帧。deque 的 pop_front 是摊还 O(1)，而 vector
+            // 的 erase(begin) 每次都要搬移全部元素——长序列上会变成 O(n²)。
+            while (entries_.size() > static_cast<std::size_t>(std::max(2, config_.maxIndexedKeyframes)))
+            {
+                entries_.pop_front();
+                ++evicted_;
+            }
             return mapPointCount;
         }
 
@@ -316,6 +347,9 @@ namespace myslam::frontend
         }
 
         [[nodiscard]] std::size_t keyframeCount() const noexcept { return entries_.size(); }
+
+        /// 因索引上限被淘汰的关键帧数（诊断用；> 0 表示更早历史已不可检索）
+        [[nodiscard]] std::size_t evictedKeyframes() const noexcept { return evicted_; }
 
         /// 已通过验证并采纳的回环数（诊断用，不参与判断）
         [[nodiscard]] std::size_t loopCount() const noexcept { return loopCount_; }
@@ -568,7 +602,12 @@ namespace myslam::frontend
         }
 
         /**
-         * @brief 用候选帧的地图点做 2D-3D PnP，得到当前帧的世界系位姿
+         * @brief 用候选帧邻域的地图点做 2D-3D PnP，得到**两关键帧的相对位姿**
+         *
+         * 所有 3D 点先变到候选帧机体系再参与 PnP，因此输出
+         * @c constraint.relative 只依赖两帧之间的几何观测，不经过任何世界系
+         * 绝对坐标。位姿图随后如何修正历史位姿，都不会让这条约束失效——
+         * 它本来就是独立观测，应当钉在两个节点之间，而不是钉在某个坐标系里。
          */
         [[nodiscard]] std::optional<LoopConstraint> verify(std::size_t candidateIndex, const Entry &current)
         {
@@ -586,6 +625,10 @@ namespace myslam::frontend
             // 与它是否恰好在某帧上看到足够多的点是两件事。
             const std::size_t lo = candidateIndex >= kNeighborhoodRadius ? candidateIndex - kNeighborhoodRadius : 0;
             const std::size_t hi = std::min(entries_.size() - 1, candidateIndex + kNeighborhoodRadius);
+            // 世界系 -> 候选帧机体系。地图点的世界坐标是「加入索引那一刻」由
+            // 估计器位姿三角化的，这个变换把它们一次性搬到候选帧自己的坐标系，
+            // 约束从此与任何全局坐标无关。
+            const domain::Pose worldToCandidateBody = candidate.pose.inverse();
             std::vector<cv::Point3f> localPoints;
             cv::Mat localDescriptors;
             std::set<std::tuple<int, int, int>> voxels;
@@ -599,14 +642,20 @@ namespace myslam::frontend
                 for (int row = 0; row < near.mapPointDescriptors.rows; ++row)
                 {
                     const cv::Point3f &point = near.mapPoints[static_cast<std::size_t>(row)];
-                    const auto key = std::tuple{static_cast<int>(std::floor(point.x / kNeighborhoodVoxel)),
-                                                static_cast<int>(std::floor(point.y / kNeighborhoodVoxel)),
-                                                static_cast<int>(std::floor(point.z / kNeighborhoodVoxel))};
+                    const domain::Vec3 inCandidate = worldToCandidateBody * domain::Vec3(point.x, point.y, point.z);
+                    if (!inCandidate.allFinite())
+                    {
+                        continue;
+                    }
+                    const auto key = std::tuple{static_cast<int>(std::floor(inCandidate.x() / kNeighborhoodVoxel)),
+                                                static_cast<int>(std::floor(inCandidate.y() / kNeighborhoodVoxel)),
+                                                static_cast<int>(std::floor(inCandidate.z() / kNeighborhoodVoxel))};
                     if (!voxels.insert(key).second)
                     {
                         continue;
                     }
-                    localPoints.push_back(point);
+                    localPoints.emplace_back(static_cast<float>(inCandidate.x()), static_cast<float>(inCandidate.y()),
+                                             static_cast<float>(inCandidate.z()));
                     localDescriptors.push_back(near.mapPointDescriptors.row(row));
                 }
             }
@@ -673,45 +722,49 @@ namespace myslam::frontend
                 return std::nullopt;
             }
 
+            // solvePnP 求的是「候选机体系点 -> 当前相机系」：p_cam = R*p_body + t。
+            // 取逆得到当前相机在候选机体系下的位姿，再乘 T_cam_body 换成机体：
+            // T_candBody_bodyCurrent = T_candBody_cam * T_cam_body。
             cv::Mat rotation;
             cv::Rodrigues(rvec, rotation);
-            domain::Mat3 R_cw; // 相机 -> 世界
+            domain::Mat3 R_cameraToCandidateBody; // 相机 -> 候选机体系
             for (int row = 0; row < 3; ++row)
             {
                 for (int col = 0; col < 3; ++col)
                 {
-                    // solvePnP 返回 world->camera，取转置得到 camera->world
-                    R_cw(row, col) = rotation.at<double>(col, row);
+                    R_cameraToCandidateBody(row, col) = rotation.at<double>(col, row);
                 }
             }
-            const domain::Vec3 centerWorld = -R_cw * domain::Vec3(tvec[0], tvec[1], tvec[2]);
-            if (!centerWorld.allFinite())
+            const domain::Vec3 centerInCandidate = -R_cameraToCandidateBody * domain::Vec3(tvec[0], tvec[1], tvec[2]);
+            if (!centerInCandidate.allFinite())
             {
                 ++rejectedPnP_;
                 ++stats_.nonFinite;
                 return std::nullopt;
             }
 
-            // 相机位姿 -> 机体位姿：T_world_body = T_world_cam * T_cam_body
-            const domain::Pose worldCamera{Eigen::Quaterniond(R_cw), centerWorld};
-            const domain::Pose worldBody = worldCamera * bodyPSensor_.inverse();
-            if (!worldBody.position.allFinite() || !worldBody.orientation.coeffs().allFinite())
+            const domain::Pose candidateFromCamera{Eigen::Quaterniond(R_cameraToCandidateBody), centerInCandidate};
+            const domain::Pose currentBodyInCandidate = candidateFromCamera * bodyPSensor_.inverse();
+            if (!currentBodyInCandidate.position.allFinite() ||
+                !currentBodyInCandidate.orientation.coeffs().allFinite())
             {
                 ++rejectedPnP_;
                 ++stats_.nonFinite;
                 return std::nullopt;
             }
 
-            // 与 VIO 位姿的一致性：若 PnP 结果与当前估计相差超过「漂移量级的
-            // 数倍」，更可能是重复纹理造成的错配，而不是一次真实回环。
-            const double correction = (worldBody.position - current.pose.position).norm();
+            // 与 VIO 相对位姿的一致性：两边都是**相对量**，位姿图是否修正过
+            // 历史位姿都不参与比较。若 PnP 测得的相对位姿与估计轨迹给出的
+            // 相差超过「漂移量级的数倍」，更可能是重复纹理造成的错配。
+            const domain::Pose vioRelative = candidate.pose.inverse() * current.pose;
+            const double correction = (currentBodyInCandidate.position - vioRelative.position).norm();
             if (correction > kMaxCorrectionMeters)
             {
                 ++rejectedPnP_;
                 ++stats_.badCorrection;
                 return std::nullopt;
             }
-            const double angle = worldBody.orientation.angularDistance(current.pose.orientation);
+            const double angle = currentBodyInCandidate.orientation.angularDistance(vioRelative.orientation);
             if (angle > kMaxCorrectionRadians)
             {
                 ++rejectedPnP_;
@@ -722,7 +775,7 @@ namespace myslam::frontend
             LoopConstraint constraint;
             constraint.from = candidate.id;
             constraint.to = current.id;
-            constraint.relative = candidate.pose.inverse() * worldBody;
+            constraint.relative = currentBodyInCandidate;
 
             // 重访的定义就是「位置重合」。PnP 给出几米的相对平移时，两帧
             // 在物理上根本不是同一处——洞穴的长直走廊与重复岩壁会让描述子
@@ -773,10 +826,11 @@ namespace myslam::frontend
         double maxCandidateAngle_{0.7};
         cv::Ptr<cv::ORB> orb_;
         cv::Ptr<cv::BFMatcher> matcher_;
-        std::vector<Entry> entries_;
+        std::deque<Entry> entries_;
         std::map<domain::KeyframeId, double> cooldown_;
         std::size_t loopCount_{0};
         std::size_t rejectedPnP_{0};
+        std::size_t evicted_{0};
         RejectionStats stats_{};
     };
 

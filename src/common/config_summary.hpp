@@ -98,6 +98,10 @@ namespace myslam::common
         out += std::format("[地图] 位姿图={} 每{}帧优化 丢失宽限={}s 位置识别候选={}\n",
                            config.map.poseGraphEnabled ? "on" : "off", config.map.poseGraphOptimizeInterval,
                            config.map.lostGraceSeconds, config.map.placeRecognitionCandidates);
+        out += std::format("[回环] 在线={} 半径={}m 时间隔断={}s 内点>={} 重投影<={}px 单帧最多={}条\n",
+                           config.loopClosure.enabled ? "on" : "off", config.loopClosure.searchRadiusMeters,
+                           config.loopClosure.minTimeGapSeconds, config.loopClosure.minInliers,
+                           config.loopClosure.maxReprojectionPx, config.loopClosure.maxConstraints);
         if (system.has_value())
         {
             out += std::format("[运行时] 相机步长={}s 时长={}s RMSE门限={}m", system->cameraDt, system->totalDuration,

@@ -702,12 +702,7 @@ namespace myslam::vio
             // 终结。旧地图的节点留在位姿图里——它仍然是一段可信的轨迹，
             // 重定位可以回来接上它。旧实现把两者混为一件事（reset 即丢弃），
             // 于是 RELOCALIZE 没有任何东西可以定位到。
-            ++mapInfo_.activeMap;
-            // mapCount 是世代口径，与是否注入位姿图无关：未注入位姿图时两张
-            // 地图跑完，旧实现仍然报告 mapCount = 1。
-            mapInfo_.mapCount = static_cast<std::size_t>(mapInfo_.activeMap) + 1;
-            ++mapInfo_.revision;
-            hasNodeInCurrentMap_ = false;
+            beginNewMapGeneration();
             visualOutageWarned_ = false;
             graceWarned_ = false;
             keyframesSinceOptimize_ = 0;
@@ -744,6 +739,52 @@ namespace myslam::vio
                 mylog::error("[流水线] {}", error_);
                 estimator_.reset();
                 model_.reset();
+            }
+        }
+
+        /**
+         * @brief 开始新的地图世代（坐标系作废）
+         *
+         * 完整重置意味着旧坐标系不再可信：这是「新一代」的开始，而不是历史
+         * 的终结。旧地图的节点留在位姿图里——它仍然是一段可信的轨迹。
+         *
+         * 世代号必须**单调递增**：新段若沿用旧段的地图号，位姿图会把两套
+         * 互不相关的坐标系当成同一张图，共视边与回环边的相对位姿全部错配；
+         * 位置识别器的跨地图过滤（`candidate.map != current.map`）也会失效。
+         */
+        void beginNewMapGeneration()
+        {
+            ++mapInfo_.activeMap;
+            // mapCount 是世代口径，与是否注入位姿图无关：未注入位姿图时两张
+            // 地图跑完，旧实现仍然报告 mapCount = 1。
+            mapInfo_.mapCount = static_cast<std::size_t>(mapInfo_.activeMap) + 1;
+            ++mapInfo_.revision;
+            hasNodeInCurrentMap_ = false;
+            if (estimator_)
+            {
+                estimator_->setActiveMap(mapInfo_.activeMap);
+            }
+        }
+
+        /**
+         * @brief 继承上一段的地图世代（坐标系连续的重建）
+         *
+         * 段重建时若新段从旧段终态接续，两段活在同一套世界系里：它们的节点
+         * 必须落在**同一张地图**，否则段边界处的共视边会因为端点不属于同一
+         * map 而被位姿图拒绝，长期一致性在每次重建处断开。
+         *
+         * @param map 要继承的地图世代号
+         * @param hasAnchor 该世代是否已经登记过位姿图锚点
+         */
+        void inheritMapGeneration(domain::MapId map, bool hasAnchor)
+        {
+            mapInfo_.activeMap = map;
+            mapInfo_.mapCount = std::max(mapInfo_.mapCount, static_cast<std::size_t>(map) + 1);
+            ++mapInfo_.revision;
+            hasNodeInCurrentMap_ = hasAnchor;
+            if (estimator_)
+            {
+                estimator_->setActiveMap(mapInfo_.activeMap);
             }
         }
 

@@ -141,6 +141,18 @@ vio = {
     recoveryPoseSigma = 0.1,
     recoveryVelSigma = 0.2,
     recoveryBiasSigma = 0.1,
+
+    -- 在线回环（三圈洞穴的主场景）：每个关键帧额外提一次 ORB，与历史关键帧
+    -- 做外观检索 + PnP 几何验证，通过的约束写回位姿图并立即优化。
+    -- 验证通过的边与共视边不同，会包一层 Huber 核，避免个别误检绑架整段轨迹。
+    loopClosureEnabled = true,
+    loopFeaturesPerFrame = 2000,   -- 每帧 ORB 特征数上限
+    loopSearchRadiusMeters = 22.0, -- 候选预筛半径 (m)
+    loopMinTimeGapSeconds = 60.0,  -- 短于此时长的两帧不算回环（正常共视）
+    loopMinInliers = 15,           -- PnP 内点数下限
+    loopMaxReprojectionPx = 6.0,   -- PnP 重投影误差上限 (px)
+    loopMaxConstraints = 1,        -- 单帧最多采纳的回环约束数
+    loopMaxIndexedKeyframes = 20000, -- 索引保留上限：超限淘汰最早条目（约 130KB/帧）
 }
 
 -- =============================================================================

@@ -18,6 +18,8 @@
  */
 
 #include "adapters/gtsam/pose_graph.hpp"
+#include "app/loop_closure.hpp"
+#include "app/trajectory_eval.hpp"
 #include "config/lua_config.hpp"
 #include "domain/camera_model.hpp"
 #include "domain/config.hpp"
@@ -26,6 +28,7 @@
 #include "log_config.hpp"
 #include "logger.hpp"
 #include "sensor/subt_dataset.hpp"
+#include "sensor/tum_dataset.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -52,6 +55,8 @@ namespace
         std::string out{"build-release/subt_loop_closed.tum"};
         std::string loopsCsv{"build-release/subt_loop_edges.csv"};
         std::size_t maxKeyframes{0};
+        /// 可选：TUM 格式真值轨迹，给出后额外报告优化前后的 ATE
+        std::string gt;
     };
 
     void printUsage()
@@ -62,6 +67,7 @@ namespace
                              "  --out FILE         修正后轨迹（默认 build-release/subt_loop_closed.tum）\n"
                              "  --loops FILE       回环清单 CSV（默认 build-release/subt_loop_edges.csv）\n"
                              "  --max-keyframes N  只处理前 N 个关键帧（快速试跑，0 = 全部）\n"
+                             "  --gt FILE          可选真值轨迹（TUM 格式），给出后报告优化前后 ATE\n"
                              "  --help             显示本帮助\n");
     }
 
@@ -127,56 +133,11 @@ namespace
         return best;
     }
 
-    struct LapStats
-    {
-        myslam::domain::Vec3 centroid{};
-        double pathLength{0.0};
-        std::size_t count{0};
-    };
-
-    /// 按弧长均分，把轨迹切成 count 段
-    std::vector<LapStats> splitByArcLength(const std::vector<myslam::domain::Pose> &poses, int count)
-    {
-        std::vector<LapStats> stats(static_cast<std::size_t>(count));
-        if (poses.size() < 2 || count <= 0)
-        {
-            return stats;
-        }
-        std::vector<double> cumulative(poses.size(), 0.0);
-        for (std::size_t i = 1; i < poses.size(); ++i)
-        {
-            cumulative[i] = cumulative[i - 1] + (poses[i].position - poses[i - 1].position).norm();
-        }
-        const double total = cumulative.back();
-        int bucket = 0;
-        for (std::size_t i = 0; i < poses.size(); ++i)
-        {
-            while (bucket + 1 < count &&
-                   cumulative[i] >= total * static_cast<double>(bucket + 1) / static_cast<double>(count))
-            {
-                ++bucket;
-            }
-            LapStats &lap = stats[static_cast<std::size_t>(bucket)];
-            lap.centroid += poses[i].position;
-            ++lap.count;
-            if (i > 0)
-            {
-                lap.pathLength += cumulative[i] - cumulative[i - 1];
-            }
-        }
-        for (LapStats &lap : stats)
-        {
-            if (lap.count > 0)
-            {
-                lap.centroid /= static_cast<double>(lap.count);
-            }
-        }
-        return stats;
-    }
-
+    /// 分圈质心与闭合误差的日志输出；分圈计算复用 @c app::splitByArcLength，
+    /// 与回放器保持同一口径。
     void reportLaps(const std::string &label, const std::vector<myslam::domain::Pose> &poses)
     {
-        const std::vector<LapStats> laps = splitByArcLength(poses, 3);
+        const std::vector<myslam::app::LapStats> laps = myslam::app::splitByArcLength(poses, 3);
         mylog::info("[{}] 分段质心：", label);
         for (std::size_t i = 0; i < laps.size(); ++i)
         {
@@ -231,6 +192,10 @@ int main(int argc, char **argv)
             next(value);
             options.maxKeyframes = static_cast<std::size_t>(std::max(0, std::atoi(value.c_str())));
         }
+        else if (arg == "--gt")
+        {
+            next(options.gt);
+        }
         else if (arg == "--help" || arg == "-h")
         {
             printUsage();
@@ -282,15 +247,14 @@ int main(int argc, char **argv)
     mylog::info("[回环] 关键帧 {} 个，图像 {} 张，相机模型 {}，等效焦距 {:.1f} px", keyframes.size(), sequence.size(),
                 cameraModel->name(), cameraModel->focalLengthPx());
 
-    myslam::frontend::LoopDetectorConfig detectorConfig;
-    detectorConfig.featuresPerFrame =
-        project.replay.maxFeatures > 0 ? std::max(600, project.replay.maxFeatures * 6) : 1200;
+    // 与在线回放共用同一份配置映射：离线示例与在线主流程的门限必须一致，
+    // 否则「离线能召回、在线召回不到」会变成两套参数各自调参的结果。
+    const myslam::frontend::LoopDetectorConfig detectorConfig =
+        myslam::frontend::makeLoopDetectorConfig(project.vio.loopClosure);
     myslam::frontend::OrbLoopDetector detector(cameraModel, bodyPSensor, detectorConfig);
 
     std::vector<myslam::domain::Pose> poses;
     poses.reserve(keyframes.size());
-    std::vector<bool> indexed;
-    indexed.reserve(keyframes.size());
 
     std::vector<myslam::frontend::LoopConstraint> loops;
     const std::size_t limit =
@@ -302,7 +266,6 @@ int main(int argc, char **argv)
         const KeyframeRecord &record = keyframes[i];
         poses.push_back(record.pose);
         const std::optional<std::size_t> frame = nearestFrame(sequence.stamps(), record.timestamp, 0.05);
-        bool ok = false;
         if (frame)
         {
             const cv::Mat gray = cv::imread(sequence.imagePath(*frame), cv::IMREAD_GRAYSCALE);
@@ -313,7 +276,6 @@ int main(int argc, char **argv)
                                                                    record.timestamp, record.pose);
                 if (mapPoints > 0)
                 {
-                    ok = true;
                     std::vector<myslam::frontend::LoopConstraint> found = detector.query(1);
                     for (auto &constraint : found)
                     {
@@ -322,7 +284,6 @@ int main(int argc, char **argv)
                 }
             }
         }
-        indexed.push_back(ok);
 
         if ((i + 1) % 200 == 0 || i + 1 == limit)
         {
@@ -390,15 +351,7 @@ int main(int argc, char **argv)
     }
     for (const auto &loop : loops)
     {
-        myslam::domain::PoseGraphEdge edge;
-        edge.map = 0;
-        edge.from = loop.from;
-        edge.to = loop.to;
-        edge.relative = loop.relative;
-        edge.covariance = detector.loopCovariance(loop.inliers);
-        edge.sharedObservations = loop.inliers;
-        edge.loopClosure = true;
-        (void)graph.addEdge(edge);
+        (void)graph.addEdge(myslam::app::makeLoopEdge(loop, /*map=*/0, detector));
     }
 
     // 连续优化直到不再修正：单次 LM 在三千节点上可能停得偏早，
@@ -427,6 +380,53 @@ int main(int argc, char **argv)
     // ---------------------------------------------------------------------
     reportLaps("优化前", poses);
     reportLaps("优化后", optimized);
+
+    // 可选真值：分圈质心只说明「三圈是否被拉回」，ATE 才能给出绝对误差。
+    // 真值按 TUM 格式读入并按时间关联，与 4_tum_vio 同一套评估口径。
+    if (!options.gt.empty())
+    {
+        const auto loadedTruth = myslam::app::loadTumTrajectory(options.gt);
+        if (!loadedTruth)
+        {
+            mylog::warn("[回环] 真值轨迹读取失败，跳过 ATE: {}", loadedTruth.error());
+        }
+        else if (loadedTruth->size() >= 3)
+        {
+            std::vector<myslam::dataset::GroundTruthPose> truth;
+            truth.reserve(loadedTruth->size());
+            for (const myslam::app::TrackSample &sample : *loadedTruth)
+            {
+                myslam::dataset::GroundTruthPose gt;
+                gt.timestamp = sample.timestamp;
+                gt.position = sample.position;
+                if (sample.orientation)
+                {
+                    gt.orientation = *sample.orientation;
+                }
+                truth.push_back(gt);
+            }
+            const auto toSamples = [&keyframes](const std::vector<myslam::domain::Pose> &track)
+            {
+                std::vector<myslam::app::TrackSample> out;
+                out.reserve(track.size());
+                for (std::size_t i = 0; i < track.size() && i < keyframes.size(); ++i)
+                {
+                    myslam::app::TrackSample sample;
+                    sample.timestamp = keyframes[i].timestamp;
+                    sample.position = track[i].position;
+                    sample.orientation = track[i].orientation;
+                    out.push_back(sample);
+                }
+                return out;
+            };
+            const myslam::app::AteMetrics before = myslam::app::evaluateAte(toSamples(poses), truth, 0.02);
+            const myslam::app::AteMetrics after = myslam::app::evaluateAte(toSamples(optimized), truth, 0.02);
+            mylog::info("[回环] ATE RMSE 优化前 {:.3f} m（{} 对）→ 优化后 {:.3f} m（{} 对）；"
+                        "旋转 RMSE {:.2f}° → {:.2f}°",
+                        before.rmse, before.matched, after.rmse, after.matched, before.rotationRmse,
+                        after.rotationRmse);
+        }
+    }
 
     {
         std::ofstream out(options.out);

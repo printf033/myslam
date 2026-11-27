@@ -17,7 +17,9 @@
 
 #include "adapters/gtsam/pose_graph.hpp"
 #include "adapters/register_builtin.hpp"
+#include "app/loop_closure.hpp"
 #include "app/run_observer.hpp"
+#include "app/trajectory_eval.hpp"
 #include "common/config_summary.hpp"
 #include "common/dataset_config.hpp"
 #include "common/ply_export.hpp"
@@ -29,6 +31,7 @@
 #include "domain/time_synchronizer.hpp"
 #include "domain/types.hpp"
 #include "frontend/mei_tracker.hpp"
+#include "frontend/orb_loop_detector.hpp"
 #include "frontend/visual_initializer.hpp"
 #include "logger.hpp"
 #include "pipeline/pipeline.hpp"
@@ -39,6 +42,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <opencv2/imgcodecs.hpp>
 #include <optional>
@@ -201,6 +205,27 @@ namespace myslam::dataset
             std::optional<Segment> segment;
             segment.emplace(config_, intrinsics_, runConfig_.maxFeatures, factory_, poseGraph);
 
+            // 在线回环检测器：**跨段保留**索引。
+            //
+            // 段重建只更换估计器与坐标系，图像内容与外观索引仍然有效；
+            // 跨地图的候选由检测器内部的 map 过滤挡掉，不会把两个坐标系的
+            // 位姿混进同一条边。检测器需要 OpenCV，因此只在回放入口可用。
+            std::unique_ptr<frontend::OrbLoopDetector> loopDetector;
+            if (config_.loopClosure.enabled && poseGraph)
+            {
+                const frontend::LoopDetectorConfig detectorConfig =
+                    frontend::makeLoopDetectorConfig(config_.loopClosure);
+                loopDetector = std::make_unique<frontend::OrbLoopDetector>(domain::makeCameraModel(intrinsics_),
+                                                                           config_.camera.bodyPSensor, detectorConfig);
+                mylog::info("[回环] 在线检测已启用：半径 {:.1f}m，时间隔断 {:.1f}s，内点下限 {}，单帧最多 {} 条",
+                            detectorConfig.searchRadiusMeters, detectorConfig.minTimeGapSeconds,
+                            detectorConfig.minInliers, config_.loopClosure.maxConstraints);
+            }
+            else if (config_.loopClosure.enabled)
+            {
+                mylog::warn("[回环] 配置要求在线检测，但位姿图未启用/未注入；回环约束无处可写，已跳过");
+            }
+
             std::ofstream tum;
             if (!runConfig_.outputTum.empty())
             {
@@ -212,6 +237,71 @@ namespace myslam::dataset
             }
 
             DatasetRunReport report;
+
+            /**
+             * @brief 成功产出位姿的关键帧记录
+             *
+             * 回放的 TUM 是流式逐帧写的，而位姿图修正发生在之后。回放结束时
+             * 用这些记录把已被修正的位姿重写回文件，主输出才是闭环后的轨迹，
+             * 而不是只修了内部容器、文件仍是原始漂移轨迹。
+             */
+            struct TrajectoryPoint
+            {
+                double timestamp{0.0};
+                domain::MapId map{0};
+                domain::KeyframeId keyframeId{0};
+                domain::Pose pose{};
+                std::size_t segment{0};
+            };
+            std::vector<TrajectoryPoint> trajectoryPoints;
+
+            // 在线回环：把一个成功关键帧索引进外观索引，并把验证通过的约束
+            // 写回位姿图、立即优化。约束的 relative 语义与 PoseGraphEdge 一致
+            // （from.pose^-1 * to.pose），可直接写入，无需再换算。
+            auto detectLoopClosure =
+                [&](const cv::Mat &gray, domain::KeyframeId id, double timestamp, const domain::Pose &pose)
+            {
+                if (!loopDetector || !poseGraph)
+                {
+                    return;
+                }
+                const domain::MapId mapId = segment->pipeline.mapInfo().activeMap;
+                const std::size_t mapPoints = loopDetector->addKeyframe(gray, id, mapId, timestamp, pose);
+                if (mapPoints == 0)
+                {
+                    // 该帧无法提供 3D 地图点，既不能作为回环目标，也无力验证
+                    // 别人；计数保留在内层统计里，这里只留一行可追溯的痕迹。
+                    mylog::debug("[回环] 关键帧 #{} 三角化未产出地图点，跳过检索", id);
+                    return;
+                }
+                for (const frontend::LoopConstraint &loop : loopDetector->query(config_.loopClosure.maxConstraints))
+                {
+                    const domain::PoseGraphEdge edge = app::makeLoopEdge(loop, mapId, *loopDetector);
+                    if (!poseGraph->addEdge(edge))
+                    {
+                        // 跨地图或重复边：必须计数，否则「没有回环」与「回环
+                        // 写不进去」在日志里是同一个样子。
+                        ++report.loopEdgesRejected;
+                        mylog::warn("[回环] 闭环 #{} → #{} 无法写入位姿图（跨地图或重复边），已丢弃", loop.from,
+                                    loop.to);
+                        continue;
+                    }
+                    ++report.loopsAccepted;
+                    mylog::info("[回环] 采纳闭环 #{} → #{}（内点 {}），已写入位姿图", loop.from, loop.to, loop.inliers);
+                    // 优化覆盖全历史，是唯一「随序列增长」的开销，单独计时。
+                    const auto optimizeStart = std::chrono::steady_clock::now();
+                    const bool corrected = poseGraph->optimize();
+                    report.loopOptimizeSeconds +=
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - optimizeStart).count();
+                    ++report.loopOptimizations;
+                    if (corrected)
+                    {
+                        ++report.loopsCorrected;
+                        mylog::info("[回环] 位姿图已用该约束修正历史位姿（{} 节点，{} 边）", poseGraph->nodes().size(),
+                                    poseGraph->edgeCount());
+                    }
+                }
+            };
 
             if (!segment->pipeline.valid())
             {
@@ -263,6 +353,14 @@ namespace myslam::dataset
                 {
                     previousState = segment->pipeline.latestState();
                 }
+                // 新段的流水线从 mapInfo 的默认值（activeMap = 0）开始。
+                // 这里必须显式决定它属于哪一代：
+                //   - 有终态可接续 → 坐标系连续，继承上一段的地图号，
+                //     否则段边界的共视边会因两端不属于同一 map 而被拒绝；
+                //   - 没有终态（从原点重来）→ 坐标系作废，必须递增世代号，
+                //     否则两套互不相关的坐标系会被位姿图当成同一张图，
+                //     相对位姿全部错配，位置识别的跨地图过滤也同时失效。
+                const domain::MapId previousMap = segment->pipeline.mapInfo().activeMap;
                 // 位姿图跨段共享：上面那个 poseGraph 变量必须传进去，
                 // 否则每段各建一张图，长期轨迹只剩最后一段。
                 segment.emplace(config_, intrinsics_, runConfig_.maxFeatures, factory_, poseGraph);
@@ -270,6 +368,14 @@ namespace myslam::dataset
                 {
                     mylog::error("[回放] 重建后的流水线无效，终止回放: {}", segment->pipeline.error());
                     return false;
+                }
+                if (previousState)
+                {
+                    segment->pipeline.inheritMapGeneration(previousMap, /*hasAnchor=*/true);
+                }
+                else
+                {
+                    segment->pipeline.beginNewMapGeneration();
                 }
                 // 新段从断裂处继续，而不是回到原点：否则轨迹在段边界跳回
                 // (0,0,0)，导出的 TUM 与点云都不是一条连续轨迹。
@@ -296,8 +402,11 @@ namespace myslam::dataset
             std::size_t imuCursor = 0;
             if (firstFrame < stamps.size())
             {
-                const double startTime = stamps[firstFrame];
-                auto it = std::upper_bound(imu.cbegin(), imu.cend(), startTime,
+                // 从**对齐后**的首帧时刻定位：offset > 0 时所需样本落在相机时刻之前，
+                // 用原始时刻做上界会把它们全部跳过，缓冲前沿永远追不上截断点。
+                const double startAligned =
+                    segment->sync.alignedTimeOf(stamps[firstFrame] + config_.camera.exposureSeconds * 0.5);
+                auto it = std::upper_bound(imu.cbegin(), imu.cend(), startAligned,
                                            [](double t, const ImuRecord &record) { return t < record.timestamp; });
                 if (it != imu.cbegin())
                 {
@@ -323,8 +432,11 @@ namespace myslam::dataset
                     break;
                 }
 
-                // 把不晚于相机时刻的 IMU 样本推入同步器，再截断到相机时刻
-                while (imuCursor < imu.size() && imu[imuCursor].timestamp <= cameraTime)
+                // 推样本上界取**对齐后**的相机时刻：advanceTo() 截断到那里。
+                // 只用原始 cameraTime 会让 offset ≠ 0 时缓冲覆盖不到截断点
+                // （offset > 0 前沿落后、offset < 0 永远到不了），两侧都会静默丢积分。
+                const double pushUntil = segment->sync.alignedTimeOf(cameraTime);
+                while (imuCursor < imu.size() && imu[imuCursor].timestamp <= pushUntil)
                 {
                     segment->sync.push(
                         domain::ImuSample{imu[imuCursor].timestamp, imu[imuCursor].accel, imu[imuCursor].gyro});
@@ -416,11 +528,14 @@ namespace myslam::dataset
                     {
                         report.initialized = true;
                         writeTum(tum, cameraTime, *init.initialPose);
+                        trajectoryPoints.push_back({cameraTime, segment->pipeline.mapInfo().activeMap, keyframeId,
+                                                    *init.initialPose, report.segments});
                         ++report.trajectorySamples;
                         if (observer_)
                         {
                             observer_->onPose(*init.initialPose);
                         }
+                        detectLoopClosure(gray, keyframeId, cameraTime, *init.initialPose);
                         ++keyframeId;
                     }
                     continue;
@@ -465,11 +580,14 @@ namespace myslam::dataset
                 {
                     const domain::Pose pose = *outcome.pose;
                     writeTum(tum, cameraTime, pose);
+                    trajectoryPoints.push_back(
+                        {cameraTime, segment->pipeline.mapInfo().activeMap, keyframeId, pose, report.segments});
                     ++report.trajectorySamples;
                     if (observer_)
                     {
                         observer_->onPose(pose);
                     }
+                    detectLoopClosure(gray, keyframeId, cameraTime, pose);
                     ++keyframeId;
 
                     // 视觉中断（变暗/遮挡）不应重建坐标系：下一帧图像依旧是黑的，
@@ -500,10 +618,89 @@ namespace myslam::dataset
             }
 
             report.keyframes = static_cast<std::size_t>(keyframeId);
+
+            // 位姿图节点位姿快照：轨迹重写与点云导出共用同一份。
+            // 每帧都去遍历全图会让导出变成 O(n²)。
+            std::map<std::pair<domain::MapId, domain::KeyframeId>, domain::Pose> corrected;
+            if (poseGraph)
+            {
+                for (const domain::PoseGraphNode &node : poseGraph->nodes())
+                {
+                    corrected.emplace(std::pair{node.map, node.id}, node.pose);
+                }
+            }
+            auto correctedPoseOf = [&corrected](domain::MapId map, domain::KeyframeId id) -> const domain::Pose *
+            {
+                const auto it = corrected.find({map, id});
+                return it == corrected.end() ? nullptr : &it->second;
+            };
+
+            // 位姿图修正回写：流式写出的 TUM 还是估计器原始位姿。定期优化
+            // 或回环优化改写了历史节点位姿之后，主输出必须跟着改，否则就会
+            // 「回环跑过了，但轨迹还是漂的」。只有确实有节点被修正时才重写，
+            // 避免每次回放都无谓地重写整份文件。
+            if (poseGraph && !trajectoryPoints.empty() && tum.is_open())
+            {
+                bool changed = false;
+                for (const TrajectoryPoint &point : trajectoryPoints)
+                {
+                    const auto it = corrected.find({point.map, point.keyframeId});
+                    if (it != corrected.end() &&
+                        ((it->second.position - point.pose.position).norm() > 1e-6 ||
+                         it->second.orientation.angularDistance(point.pose.orientation) > 1e-6))
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (changed)
+                {
+                    tum.close();
+                    std::ofstream rewritten(runConfig_.outputTum, std::ios::trunc);
+                    if (rewritten)
+                    {
+                        // 段边界注释与在线写出时一致：首段不写，后续段才分段。
+                        std::size_t currentSegment = trajectoryPoints.front().segment;
+                        for (const TrajectoryPoint &point : trajectoryPoints)
+                        {
+                            if (point.segment != currentSegment)
+                            {
+                                currentSegment = point.segment;
+                                writeTumSegment(rewritten, currentSegment, point.timestamp);
+                            }
+                            const domain::Pose *correctedPose = correctedPoseOf(point.map, point.keyframeId);
+                            writeTum(rewritten, point.timestamp, correctedPose ? *correctedPose : point.pose);
+                        }
+                        report.correctedTrajectory = true;
+                        mylog::info("[回放] 轨迹已用位姿图修正后的位姿重写: {}（{} 个关键帧）",
+                                    runConfig_.outputTum.string(), trajectoryPoints.size());
+                    }
+                    else
+                    {
+                        mylog::warn("[回放] 无法重写修正轨迹文件: {}", runConfig_.outputTum.string());
+                    }
+                }
+            }
             const domain::EstimatorDiagnostics diagnostics = segment->pipeline.diagnostics();
             if (!runConfig_.plyPath.empty() && segment)
             {
                 accumulatePoints(*segment, exportedLandmarks, exportedTrajectory);
+                if (report.correctedTrajectory)
+                {
+                    // 路标活在估计器世界系，位姿图修正只改关键帧位姿，二者
+                    // 之间没有可用的逐帧变换能同时套用。代之以修正后的轨迹
+                    // 点重写，路标保持原位并在日志里说明——把两套坐标硬凑在
+                    // 一个点云里，比明确告警更糟。
+                    exportedTrajectory.clear();
+                    exportedTrajectory.reserve(trajectoryPoints.size());
+                    for (const TrajectoryPoint &point : trajectoryPoints)
+                    {
+                        const domain::Pose *correctedPose = correctedPoseOf(point.map, point.keyframeId);
+                        exportedTrajectory.push_back((correctedPose ? *correctedPose : point.pose).position);
+                    }
+                    mylog::warn("点云轨迹已用修正后位姿重写；路标仍处于未修正的估计器世界系，"
+                                "两者不再严格一致（回环只修正关键帧位姿）");
+                }
                 if (const auto written = io::writePly(runConfig_.plyPath, exportedLandmarks, exportedTrajectory);
                     written)
                 {
@@ -524,6 +721,31 @@ namespace myslam::dataset
             if (segment.has_value())
             {
                 accumulatedTimings_.merge(segment->pipeline.timings());
+            }
+            if (loopDetector)
+            {
+                report.loopIndexEvicted = loopDetector->evictedKeyframes();
+                if (report.loopIndexEvicted > 0)
+                {
+                    mylog::warn("[回环] 索引超过上限，已淘汰最早的 {} 帧；更早的历史不再参与检索",
+                                report.loopIndexEvicted);
+                }
+                // 回环不是「跑了就有结果」：必须能从日志区分「没有候选」
+                // 与「候选被几何门控拒绝」，否则调参数只能靠猜。
+                const frontend::OrbLoopDetector::RejectionStats &st = loopDetector->rejectionStats();
+                mylog::info("[回环] 索引 {} 帧，验证 {} 次 → 匹配不足 {} / 内点不足 {} / 非有限 {} / "
+                            "偏离VIO {} / 非重访 {} / 采纳 {}",
+                            loopDetector->keyframeCount(), st.verified, st.tooFewMatches, st.lowInliers, st.nonFinite,
+                            st.badCorrection, st.notCoincident, st.accepted);
+                std::vector<int> histogram = st.inlierHistogram;
+                if (!histogram.empty())
+                {
+                    std::sort(histogram.begin(), histogram.end());
+                    const std::size_t n = histogram.size();
+                    mylog::info("[回环] RANSAC 内点数 P50={} P90={} 最大={}（共 {} 次求解，门限 {}）", histogram[n / 2],
+                                histogram[std::min(n - 1, n * 9 / 10)], histogram.back(), n,
+                                config_.loopClosure.minInliers);
+                }
             }
             writeTimings();
             mylog::info("📊 数据集回放完成: 处理 {} 帧, 关键帧 {}, IMU {} 条, 初始化 {}", report.framesProcessed,
@@ -573,10 +795,7 @@ namespace myslam::dataset
             {
                 return;
             }
-            const domain::Vec3 t = pose.position;
-            const Eigen::Quaterniond &q = pose.orientation;
-            stream << timestamp << " " << t.x() << " " << t.y() << " " << t.z() << " " << q.x() << " " << q.y() << " "
-                   << q.z() << " " << q.w() << "\n";
+            app::writeTumLine(stream, timestamp, pose);
         }
 
         /// 把分段耗时写到 CSV（空则不写）。失败只告警：计时是观测设施。

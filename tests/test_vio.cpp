@@ -737,6 +737,112 @@ int main()
     }
 
     // ------------------------------------------------------------------
+    // 调用方契约：推样本上界必须是对齐时刻，cursor 也必须从对齐后的首帧定位
+    //
+    // 回放器的旧实现用原始 cameraTime 定位 cursor 并以它作为推样本上界。
+    // offset > 0 时对齐时刻早于相机时刻，缓冲前沿永远落后于截断点；
+    // offset < 0 时对齐时刻晚于相机时刻，缓冲根本到不了截断点。
+    // 两个方向都静默丢积分，而且不报错。
+    // ------------------------------------------------------------------
+    {
+        myslam::domain::ImuConfig imu;
+        imu.rateHz = 200.0;
+        imu.maxGapFactor = 10.0;
+
+        // 数据集：IMU 从 -0.3 s 开始，覆盖正偏移所需的更早样本
+        std::vector<myslam::domain::ImuSample> samples;
+        for (double t = -0.3; t <= 1.0 + 1e-12; t += 0.005)
+        {
+            samples.push_back({t, myslam::domain::Vec3::Zero(), myslam::domain::Vec3::Zero()});
+        }
+
+        // 复刻回放主循环：cursor 定位 + 推样本 + 截断。aligned=true 走契约路径。
+        auto replayLike = [&](double offset, bool aligned, double &integrated, double &until)
+        {
+            myslam::domain::TimeSynchronizer sync(imu);
+            sync.setTimeOffset(offset);
+            sync.resetToCameraTime(0.0);
+
+            const double firstCam = 1.0 / 30.0;
+            const double cursorTime = aligned ? sync.alignedTimeOf(firstCam) : firstCam;
+            std::size_t cursor = 0;
+            while (cursor < samples.size() && samples[cursor].timestamp <= cursorTime)
+            {
+                ++cursor;
+            }
+            if (cursor > 0)
+            {
+                --cursor;
+            }
+
+            integrated = 0.0;
+            for (int f = 1; f <= 6; ++f)
+            {
+                const double cam = (1.0 / 30.0) * static_cast<double>(f);
+                const double pushUntil = aligned ? sync.alignedTimeOf(cam) : cam;
+                while (cursor < samples.size() && samples[cursor].timestamp <= pushUntil)
+                {
+                    sync.push(samples[cursor]);
+                    ++cursor;
+                }
+                integrated += sync.advanceTo(cam).integratedSeconds;
+            }
+            until = sync.integratedUntil();
+        };
+
+        double integrated = 0.0;
+        double until = 0.0;
+        replayLike(0.2, true, integrated, until);
+        expectTrue(std::abs(until) < 1e-9 && integrated > 0.15,
+                   "positive offset reaches the aligned time and integrates the trailing span");
+        replayLike(-0.2, true, integrated, until);
+        expectTrue(std::abs(until - 0.4) < 1e-9 && integrated > 0.15,
+                   "negative offset reaches the aligned time and integrates the trailing span");
+        replayLike(0.0, true, integrated, until);
+        expectTrue(std::abs(until - 0.2) < 1e-9 && integrated > 0.15, "zero offset keeps the existing behaviour");
+
+        // 旧路径（cursor 与推样本上界都用原始 cameraTime）在非零偏移下丢积分
+        replayLike(0.2, false, integrated, until);
+        expectTrue(integrated < 1e-9 && std::abs(until + 0.2) < 1e-9,
+                   "raw camera time as the push bound starves the buffer for a positive offset");
+        replayLike(-0.2, false, integrated, until);
+        expectTrue(integrated < 0.01 && until < 0.25,
+                   "raw camera time as the push bound leaves a dead zone for a negative offset");
+    }
+
+    // ------------------------------------------------------------------
+    // 轨迹对齐：umeyama 要求 m×n（每列一个点），按行喂会让它把点数当维度
+    //
+    // 按行时 n 大只算错（不报错），n 小直接越界崩溃。用已知刚体变换
+    // 生成点集，对齐必须精确恢复它。
+    // ------------------------------------------------------------------
+    {
+        const double c = std::cos(0.4);
+        const double s = std::sin(0.4);
+        Eigen::Matrix3d rotation;
+        rotation << c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0;
+        const myslam::domain::Vec3 translation(1.0, -2.0, 0.5);
+
+        std::vector<myslam::domain::Vec3> estimated;
+        std::vector<myslam::domain::Vec3> reference;
+        for (int i = 0; i < 8; ++i)
+        {
+            const myslam::domain::Vec3 point(0.1 * i, 0.05 * i * i - 0.3, 0.2 * std::sin(static_cast<double>(i)));
+            estimated.push_back(point);
+            reference.push_back(rotation * point + translation);
+        }
+
+        const auto alignment = myslam::app::estimateAlignment(estimated, reference);
+        expectTrue(alignment.has_value(), "rigidly transformed track is alignable");
+        if (alignment)
+        {
+            expectTrue((alignment->rotation - rotation).norm() < 1e-9 &&
+                           (alignment->translation - translation).norm() < 1e-9,
+                       "umeyama recovers the known rotation and translation");
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 高频外推：时间戳是积分区间的终点；非正步长不得凭空推进
     // ------------------------------------------------------------------
     {
@@ -1895,7 +2001,7 @@ int main()
                    "the estimator group names the backend that will run");
 
         const auto lines = myslam::common::summarizeConfigLines(config, runtime);
-        expectTrue(lines.size() == 11, "the summary is split into one line per group");
+        expectTrue(lines.size() == 12, "the summary is split into one line per group");
 
         // 回放入口没有 SystemConfig。传一个默认构造的实例会打印「时长=5s」，
         // 而回放时长由序列本身决定——那是与事实不符的数字，不是无害的占位。

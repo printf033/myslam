@@ -364,6 +364,90 @@ int main()
         expectTrue(finalYaw < 1e-3, "accumulated heading error is corrected, not only translation");
     }
 
+    // ------------------------------------------------------------------
+    // 回环边：独立观测提供的绝对约束把闭合误差压低
+    //
+    // 共视边与 VIO 初值完全自洽（残差恒为 0），因此它们无法发现漂移；
+    // 这正是「回环跑过了但轨迹还是漂的」的反例——约束必须真的带回新信息。
+    // ------------------------------------------------------------------
+    {
+        adapters::GtsamPoseGraph graph;
+        // 绕一圈回到起点；VIO 最后一步多漂了 2 m（y 方向）
+        const std::vector<domain::Pose> vio = {makePose(0.0, 0.0, 0.0), makePose(10.0, 0.0, 0.0),
+                                               makePose(10.0, 10.0, 0.0), makePose(0.0, 10.0, 0.0),
+                                               makePose(0.0, 2.0, 0.0)};
+        for (std::size_t i = 0; i < vio.size(); ++i)
+        {
+            domain::PoseGraphNode node;
+            node.map = 0;
+            node.id = static_cast<domain::KeyframeId>(i);
+            node.pose = vio[i];
+            node.covariance = i == 0 ? domain::PoseCovariance{} : domain::Mat6::Identity();
+            graph.addNode(node);
+            if (i > 0)
+            {
+                domain::PoseGraphEdge edge;
+                edge.map = 0;
+                edge.from = static_cast<domain::KeyframeId>(i - 1);
+                edge.to = static_cast<domain::KeyframeId>(i);
+                edge.relative = vio[i - 1].inverse() * vio[i];
+                edge.covariance = domain::defaultRelativeCovariance();
+                edge.sharedObservations = 50;
+                graph.addEdge(edge);
+            }
+        }
+
+        const auto closureError = [&graph]()
+        {
+            const auto nodes = graph.nodes();
+            return (nodes.back().pose.position - nodes.front().pose.position).norm();
+        };
+        const double before = closureError();
+        expectTrue(before > 1.5, "the open chain starts with a visible closure gap");
+
+        // 只靠共视边：边与初值自洽，无修正
+        graph.optimize();
+        expectTrue(closureError() > 1.5, "covibility-only optimization cannot close the loop");
+
+        domain::PoseGraphEdge loopEdge;
+        loopEdge.map = 0;
+        loopEdge.from = static_cast<domain::KeyframeId>(vio.size() - 1);
+        loopEdge.to = 0;
+        loopEdge.relative = domain::Pose{}; // 真值：回到起点
+        loopEdge.covariance = domain::defaultRelativeCovariance() * 1e-3;
+        loopEdge.sharedObservations = 200;
+        loopEdge.loopClosure = true;
+        expectTrue(graph.addEdge(loopEdge), "a loop edge is accepted");
+        expectTrue(graph.optimize(), "a loop edge triggers a correction");
+        expectTrue(closureError() < 0.5 * before, "the loop edge reduces the closure error");
+    }
+
+    // ------------------------------------------------------------------
+    // 误检回环不得绑架轨迹：Huber 核把大残差的错边降为线性权重
+    // ------------------------------------------------------------------
+    {
+        adapters::GtsamPoseGraph graph;
+        buildChain(graph, /*map=*/0, /*count=*/6, /*driftPerStep=*/0.0);
+
+        // 一条方向完全错误的回环边：声称节点 0 与节点 5 相距 8 m
+        domain::PoseGraphEdge wrongLoop;
+        wrongLoop.map = 0;
+        wrongLoop.from = 5;
+        wrongLoop.to = 0;
+        wrongLoop.relative = makePose(8.0, 0.0, 0.0);
+        wrongLoop.covariance = domain::defaultRelativeCovariance();
+        wrongLoop.sharedObservations = 15;
+        wrongLoop.loopClosure = true;
+        graph.addEdge(wrongLoop);
+        graph.optimize();
+
+        const auto nodes = graph.nodes();
+        expectTrue(nodes.back().pose.position.x() > 2.0,
+                   "a Huber-wrapped bad loop edge does not drag the tail to the claimed location");
+        const double step = (nodes.back().pose.position - nodes[nodes.size() - 2].pose.position).norm();
+        expectTrue(step > 0.5 && step < 2.0, "covibility edges keep the chain's geometry under a bad loop edge");
+    }
+
     std::printf("checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
