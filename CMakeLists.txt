@@ -31,6 +31,19 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# -----------------------------------------------------------------------------
+# 关闭 C++ 模块扫描
+#
+# CMake ≥ 3.28 配合支持 modules 的编译器（GCC 14+ / Clang 16+）时，Ninja 生成器
+# 会默认开启 CXX_SCAN_FOR_MODULES，为每个编译单元生成 .ddi 依赖文件。仓库自带
+# 的 gtsam 在这一步会失败（GCC 15 下报「写 .ddi 时参数无效」，构建直接中断），
+# 而本项目不使用 C++ 模块。显式关闭，使 CI 与本地构建的行为一致。
+#
+# 这段必须放在 project() 之后、任何 add_subdirectory() 之前：变量在 target
+# 创建时被读取，晚于 gtsam 的子目录就会失效。
+# -----------------------------------------------------------------------------
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
 # Top-level defaults
 if(MYSLAM_IS_TOP_LEVEL)
     if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)

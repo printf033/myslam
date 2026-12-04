@@ -15,6 +15,7 @@
 
 #include "domain/camera_model.hpp"
 #include "domain/config.hpp"
+#include "domain/health_monitor.hpp"
 #include "domain/ports.hpp"
 #include "domain/propagator.hpp"
 #include "domain/status.hpp"
@@ -22,6 +23,8 @@
 #include "logger.hpp"
 #include <algorithm>
 #include <cmath>
+#include <deque>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -39,7 +42,8 @@ namespace myslam::adapters
             // （R←R⊗Exp(ωdt)、a_w=R(a−ba)+g、p += v dt + ½a dt²），与
             // domain::StatePropagator 逐行相同。两份公式一旦需要修正
             // （例如时间戳语义、步长异常处理），必然只改一处。
-            : propagator_(config.imu)
+            : propagator_(config.imu),
+              healthMonitor_(config.health)
         {
         }
 
@@ -59,6 +63,9 @@ namespace myslam::adapters
             propagator_.reset(initialState);
             firstKeyframeId_ = firstKeyframe.id;
             keyframeCount_ = 1;
+            history_.clear();
+            history_.push_back({firstKeyframe.id, initialState.timestamp, initialState.pose, std::nullopt, activeMap_});
+            healthMonitor_.reset();
             return true;
         }
 
@@ -86,31 +93,54 @@ namespace myslam::adapters
                              imu.size(), visualObservations_);
             }
 
+            // 健康上报：纯航位推的误差按 t²/t³ 增长，但「速度跳变」「零偏发散」
+            // 这类硬失败仍然有意义。视觉观测本就不参与约束，因此把活跃特征数
+            // 当成「不受限」传给诊断器——用 visualObservations_ 会因为视觉天然
+            // 不被使用而永远报降级。
+            lastHealth_ = healthMonitor_.inspect(state_, std::numeric_limits<std::size_t>::max());
+
+            history_.push_back({keyframe.id, state_.timestamp, state_.pose, std::nullopt, activeMap_});
+            while (history_.size() > kMaxHistoryKeyframes)
+            {
+                history_.pop_front();
+            }
+
             result.status = domain::StepStatus::OK;
             result.recovery = domain::RecoveryAction::NONE;
             result.state = state_;
-            result.health = {true, domain::Degradation::NONE, "纯 IMU 航位推算（无视觉约束）"};
+            result.health = lastHealth_;
             return result;
         }
 
         [[nodiscard]] domain::KinematicState latestState() const override { return state_; }
 
-        [[nodiscard]] domain::HealthReport health() const override
-        {
-            return {true, domain::Degradation::NONE, "纯 IMU 航位推算（无视觉约束）"};
-        }
+        [[nodiscard]] domain::HealthReport health() const override { return lastHealth_; }
 
+        /**
+         * @brief 快照：本后端实际拥有的每当键帧
+         *
+         * 旧实现恒返回 `{firstKeyframeId_, state_.timestamp, state_.pose}`：
+         * id 与位姿/时间不匹配，同一个 id 被反复报告。导出轨迹与时间关联
+         * 因此全部落空，A/B 对比时这条基线在结构上是不可评估的。
+         */
         [[nodiscard]] domain::EstimateSnapshot snapshot() const override
         {
             domain::EstimateSnapshot snapshot;
-            snapshot.keyframes.push_back({firstKeyframeId_, state_.timestamp, state_.pose, std::nullopt, activeMap_});
+            snapshot.keyframes.assign(history_.begin(), history_.end());
             return snapshot;
         }
 
-        [[nodiscard]] domain::EstimatorDiagnostics diagnostics() const override { return {0, 0, 0}; }
+        [[nodiscard]] domain::EstimatorDiagnostics diagnostics() const override { return {0, 0, 0, 0}; }
 
     private:
+        /// 快照保留的关键帧上限：纯航位推没有滑动窗口，必须自己截断
+        static constexpr std::size_t kMaxHistoryKeyframes = 2000;
+
         domain::StatePropagator propagator_;
+        domain::HealthMonitor healthMonitor_;
+        domain::HealthReport lastHealth_{};
+        /// 每当键帧的快照（id、时间、位姿三者严格对应）
+        std::deque<domain::KeyframeState> history_;
         domain::KinematicState state_{};
         domain::KeyframeId firstKeyframeId_{0};
         std::size_t keyframeCount_{0};

@@ -30,6 +30,7 @@ JOBS="${JOBS:-$(nproc)}"
 # 1 = 从 thirdparty/opencv 子模块构建 OpenCV（默认用系统包）
 OPENCV_BUNDLED="${OPENCV_BUNDLED:-0}"
 DATA_ROOT="${MYSLAM_DATA_ROOT:-$ROOT/../data}"
+DENSE_DIR_OPT=""
 CONFIG="${MYSLAM_CONFIG:-$ROOT/config/config.lua}"
 # 默认选唯一带 camera_info 的包：开箱即可跑视觉，无需外部标定
 DEFAULT_BAG="$DATA_ROOT/rosbag2_2026_07_25-19_05_21"
@@ -51,6 +52,7 @@ usage() {
   --out FILE.tum      轨迹输出（默认 <BUILD_DIR>/rosbag_<包名>.tum）
   --plot              回放结束后用 matplotlib 画轨迹图
   --no-build          跳过配置与编译，直接运行已有二进制
+  --dense-dir DIR     MASt3R 深度图目录（同 dataset.viz.denseDepthPath）
   -h, --help          显示本帮助
 
 以下参数原样透传给 VIO 程序:
@@ -96,6 +98,7 @@ while [ $# -gt 0 ]; do
         --out)      OUT="$2"; shift 2 ;;
         --plot)     PLOT=1; shift ;;
         --no-build) DO_BUILD=0; shift ;;
+        --dense-dir) DENSE_DIR_OPT="$2"; shift 2 ;;
         -h|--help)  usage; exit 0 ;;
         -*)
             if is_passthru_with_value "$1"; then
@@ -193,7 +196,18 @@ mkdir -p "$(dirname "$OUT")"
 echo "==> VIO 回放: $BAG"
 echo "    配置: $CONFIG"
 echo "    轨迹: $OUT"
-"$BIN" "$BAG" --config "$CONFIG" --out "$OUT" ${PASSTHRU[@]+"${PASSTHRU[@]}"}
+EFFECTIVE_CONFIG="$CONFIG"
+if [ -n "$DENSE_DIR_OPT" ]; then
+    # 用临时配置注入路径，不动受版本控制的配置
+    EFFECTIVE_CONFIG="$BUILD_DIR/dense_tmp.lua"
+    sed "s|^\\([[:space:]]*denseDepthPath[[:space:]]*=[[:space:]]*\\)\".*\"|\\1\"$DENSE_DIR_OPT\"|" \
+        "$CONFIG" > "$EFFECTIVE_CONFIG"
+    if ! grep -q "denseDepthPath = \"$DENSE_DIR_OPT\"" "$EFFECTIVE_CONFIG"; then
+        echo "⚠️  配置里没有 denseDepthPath 字段，注入失败" >&2
+        EFFECTIVE_CONFIG="$CONFIG"
+    fi
+fi
+"$BIN" "$BAG" --config "$EFFECTIVE_CONFIG" --out "$OUT" ${PASSTHRU[@]+"${PASSTHRU[@]}"}
 
 if [ "$PLOT" -eq 1 ]; then
     if [ ! -s "$OUT" ]; then

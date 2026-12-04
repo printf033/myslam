@@ -135,7 +135,7 @@ namespace myslam::domain
                 // 断档检查只对本样本做一次（跨帧保留的样本会被再次访问）
                 if (sample.timestamp > checkedThrough_ + 1e-12)
                 {
-                    if (lastSeenTimestamp_ >= 0.0 && sample.timestamp - lastSeenTimestamp_ > maxGapSeconds_)
+                    if (hasSeenTimestamp_ && sample.timestamp - lastSeenTimestamp_ > maxGapSeconds_)
                     {
                         result.gapDetected = true;
                         result.gapSeconds = sample.timestamp - lastSeenTimestamp_;
@@ -162,13 +162,16 @@ namespace myslam::domain
                 const double to = std::min(segmentEnd, target);
                 if (to > from)
                 {
-                    result.slices.push_back(ImuSlice{sample, to - from});
+                    // 必须把区间起点一并交给消费方：跨相机时刻切分时，残余段的
+                    // 起点是上一帧的截断点而非样本时刻，只给 dt 会让终点算错。
+                    result.slices.push_back(ImuSlice{sample, to - from, from});
                     result.integratedSeconds += to - from;
                     integratedUntil_ = to;
                     hasBaseline_ = true;
                 }
 
                 lastSeenTimestamp_ = sample.timestamp;
+                hasSeenTimestamp_ = true;
 
                 if (segmentEnd > target)
                 {
@@ -187,6 +190,10 @@ namespace myslam::domain
             integratedUntil_ = timestamp;
             hasBaseline_ = timestamp >= 0.0;
             lastSeenTimestamp_ = -1.0;
+            // 用显式标志而不是 `lastSeenTimestamp_ >= 0`：时间戳是相对秒，负值合法
+            // （mav0 以相机首帧为原点时 IMU 常常为负）。拿数值当哨兵会让负时间段
+            // 的断档检测被永久跳过，跨缺失区间被静默积分。
+            hasSeenTimestamp_ = false;
             checkedThrough_ = -1e300;
         }
 
@@ -216,6 +223,9 @@ namespace myslam::domain
         double integratedUntil_{-1.0};
         bool hasBaseline_{false};
         double lastSeenTimestamp_{-1.0};
+        /// 是否已有过一个「上一」样本。不能拿 lastSeenTimestamp_ 的数值当哨兵，
+        /// 因为时间戳可为负。
+        bool hasSeenTimestamp_{false};
         double checkedThrough_{-1e300};
         SyncStats stats_{};
     };

@@ -566,7 +566,10 @@ int main(int argc, char **argv)
     if (runConfig.viz.showWindow || !runConfig.viz.videoPath.empty())
     {
         myslam::vio::VioPipeline probe(vioConfig);
-        observer = std::make_unique<myslam::viz::ReplayObserver>(runConfig.viz, intrinsics, probe.observationModel());
+        // 传 vioConfig：稠密点云反投影需要真实的相机-IMU 外参。
+        observer =
+            std::make_unique<myslam::viz::ReplayObserver>(runConfig.viz, intrinsics, probe.observationModel(),
+                                                          std::vector<myslam::domain::GroundTruthPose>{}, &vioConfig);
     }
     std::string vizDesc;
     if (runConfig.viz.showWindow)

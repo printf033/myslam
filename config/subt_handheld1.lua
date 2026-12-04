@@ -90,7 +90,10 @@ vio = {
 
     -- 视觉观测噪声与鲁棒核
     pixelNoiseSigma = 1.0,             -- 特征点重投影高斯噪声 (像素)
-    huberLossDelta = 1.345,            -- Huber 损失阈值
+    -- Huber 阈值作用在**白化残差的模**上，像素因子是 2 维：
+    -- 2 维 95% 分位 = sqrt(chi2_2(0.95)) = 2.448。
+    -- （1.345 是 1 维的 95% 常数，用到 2 维上只覆盖 59.5%，会过度降权。）
+    huberLossDelta = 2.448,            -- Huber 损失阈值（2 维白化残差模）
     maxReprojectionError = 8.0,        -- 优化后外点软门限 (像素)
     maxReprojectionErrorHard = 15.0,   -- 优化后外点硬门限 (像素)，应不严于软门限
     maxReprojectionErrorPreopt = 50.0, -- 预优化预门控宽门限 (像素)，应最宽松
@@ -270,6 +273,21 @@ dataset = {
         trailMaxPoints = 20000, -- 轨迹小地图保留的最大点数
         videoFps = 0,           -- 0 = 跟随序列的相机频率；非 0 = 固定帧率
         playbackRate = 0.0,     -- 0 = 不限速；1 = 实时；2 = 两倍速
+        -- MASt3R 稠密深度面板：scripts/mast3r_depth.py 的 --output 目录。
+        -- 空 = 关闭。这是离线预计算的显示资源，不进估计器。
+        denseDepthPath = "",
+        viewDepthWidth = 260,
+        denseDepthMaxAge = 2.0,
+        showDensePointsInCloud = true,
+        densePointStep = 4,
+        denseScaleMinSamples = 15,
+        denseScaleSmoothing = 0.3,
+        -- 稠密点累积：true = 跨帧累积（能看到走遍的整个场景，但表面有厚度）；
+        -- false = 只显示当前这一张深度图反投影的点（干净，只有当前视角）
+        denseAccumulate = true,
+        denseVoxelSize = 0.15,    -- 体素去重边长（米）；越大越干净、细节越少
+        denseMaxPoints = 120000,  -- 累积上限，达到后停止插入
+        denseScaleResetRatio = 0.15, -- 尺度变化超过该比例就清空重建
     },
 }
 

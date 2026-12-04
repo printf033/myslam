@@ -110,6 +110,8 @@ namespace myslam::domain
         std::size_t zuptCount{0};       ///< 零速更新累计生效次数
         std::size_t recoveredFrames{0}; ///< 内部局部恢复次数
         std::size_t activeLandmarks{0}; ///< 当前活跃路标数
+        /// 被撤销外点标记、重新参与优化的路标累计次数
+        std::size_t revivedLandmarks{0};
     };
 
 } // namespace myslam::domain

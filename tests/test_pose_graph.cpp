@@ -448,6 +448,20 @@ int main()
         expectTrue(step > 0.5 && step < 2.0, "covibility edges keep the chain's geometry under a bad loop edge");
     }
 
+    // ------------------------------------------------------------------
+    // 回环 Huber δ 必须是 6 维残差的尺度，不是一维的 1.345
+    //
+    // GTSAM 把鲁棒核作用在【6 维白化残差的欧氏范数】上。1.345 是一维
+    // 标准正态的 95% 分位，套到 6 维上只覆盖 6.4% 的正确边。这里钉住它没被
+    // 改回去：阈值应当接近 sqrt(chi2_6(0.95)) = 3.55。
+    // ------------------------------------------------------------------
+    {
+        expectTrue(adapters::GtsamPoseGraph::kLoopHuberDelta > 3.0,
+                   "loop-edge Huber delta is scaled for the 6-D pose residual, not the 1-D value");
+        expectTrue(adapters::GtsamPoseGraph::kLoopHuberDelta < 5.0,
+                   "loop-edge Huber delta stays near the 6-D 95% quantile (3.55)");
+    }
+
     std::printf("checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

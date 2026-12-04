@@ -28,7 +28,6 @@
 #include "log_config.hpp"
 #include "logger.hpp"
 #include "sensor/subt_dataset.hpp"
-#include "sensor/tum_dataset.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -382,7 +381,7 @@ int main(int argc, char **argv)
     reportLaps("优化后", optimized);
 
     // 可选真值：分圈质心只说明「三圈是否被拉回」，ATE 才能给出绝对误差。
-    // 真值按 TUM 格式读入并按时间关联，与 4_tum_vio 同一套评估口径。
+    // 真值按 TUM 轨迹文件格式读入并按时间关联，与回放路径共用同一套评估口径。
     if (!options.gt.empty())
     {
         const auto loadedTruth = myslam::app::loadTumTrajectory(options.gt);
@@ -392,11 +391,11 @@ int main(int argc, char **argv)
         }
         else if (loadedTruth->size() >= 3)
         {
-            std::vector<myslam::dataset::GroundTruthPose> truth;
+            std::vector<myslam::domain::GroundTruthPose> truth;
             truth.reserve(loadedTruth->size());
             for (const myslam::app::TrackSample &sample : *loadedTruth)
             {
-                myslam::dataset::GroundTruthPose gt;
+                myslam::domain::GroundTruthPose gt;
                 gt.timestamp = sample.timestamp;
                 gt.position = sample.position;
                 if (sample.orientation)

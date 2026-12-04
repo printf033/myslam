@@ -115,7 +115,8 @@ int main()
 
     const auto observationModel = myslam::domain::makeVirtualPinholeModel(config.camera.intrinsics);
     myslam::vio::VioSimulator simulator(myslam::vio::makeSimulatorOptions(config), observationModel);
-    myslam::vio::VisualImuInitializer initializer(config.initialization, config.imu, config.camera.intrinsics);
+    myslam::vio::VisualImuInitializer initializer(config.initialization, config.imu, config.camera.intrinsics,
+                                                  config.camera.bodyPSensor.orientation);
 
     // ------------------------------------------------------------------
     // 观测充分：必须解出结果，且速度与真值同量级同方向
@@ -164,6 +165,74 @@ int main()
             // 实验性：机制跑通，但精度需要非线性精化与真实数据标定后才能
             // 作为默认初始化路径。
             expectTrue(result.state.velocity.norm() < 10.0, "estimated speed stays physically plausible");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 陀螺零偏符号：估计值必须与仿真真值同向
+    //
+    // 法方程右侧写成 +Jᵀr（而非 -Jᵀr）会把解整体翻转成 -真值，而「模长
+    // < 0.2」的物理上限只看大小、拦不住符号错误；随后「用估计的零偏重新
+    // 积分」会把漂移从 1σ 放大到 2σ。
+    // ------------------------------------------------------------------
+    {
+        const myslam::vio::SimulatorOptions options = [&]
+        {
+            myslam::vio::SimulatorOptions o = myslam::vio::makeSimulatorOptions(config);
+            o.gyroBias = myslam::domain::Vec3(0.02, -0.01, 0.005);
+            return o;
+        }();
+        myslam::vio::VioSimulator biasedSimulator(options, observationModel);
+        myslam::vio::VisualImuInitializer biasedInitializer(config.initialization, config.imu, config.camera.intrinsics,
+                                                            config.camera.bodyPSensor.orientation);
+
+        const Sample sample = collect(biasedSimulator, 1.15, 0.7, 0.07);
+        const myslam::domain::DynamicInitResult result = biasedInitializer.tryInitialize(sample.frames, sample.imu);
+        expectTrue(result.success, "dynamic initialization succeeds with an injected gyro bias");
+        if (result.success)
+        {
+            const myslam::domain::Vec3 estimated = result.state.bias.gyro;
+            std::printf("[gyro-bias] detail=%s\n", result.detail.c_str());
+            std::printf("[gyro-bias] 估计=[%.5f, %.5f, %.5f] 真值=[%.5f, %.5f, %.5f] dot=%.6f\n", estimated.x(),
+                        estimated.y(), estimated.z(), options.gyroBias.x(), options.gyroBias.y(), options.gyroBias.z(),
+                        estimated.dot(options.gyroBias));
+            // 同向：点积大于零。若符号被翻转（旧 bug），点积为负。
+            expectTrue(estimated.dot(options.gyroBias) > 0.0,
+                       "estimated gyro bias points the same way as the truth (sign not flipped)");
+            expectTrue((estimated - options.gyroBias).cwiseAbs().maxCoeff() < 0.02,
+                       "estimated gyro bias stays close to the injected truth, not merely same-sign");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 高像素噪声：RANSAC 阈值单位是像素，参数错位会系统性少收内点
+    //
+    // 旧代码把 2/focal 传给 prob、0.999 传给 threshold，等于 1% 置信度 +
+    // 0.999 px 门限。把噪声提到 2 px，正确参数下仍能解出，错误参数下
+    // 内点率明显偏低。
+    // ------------------------------------------------------------------
+    {
+        const myslam::vio::SimulatorOptions options = [&]
+        {
+            myslam::vio::SimulatorOptions o = myslam::vio::makeSimulatorOptions(config);
+            o.pixelNoiseSigma = 2.0;
+            return o;
+        }();
+        myslam::vio::VioSimulator noisySimulator(options, observationModel);
+        myslam::vio::VisualImuInitializer noisyInitializer(config.initialization, config.imu, config.camera.intrinsics,
+                                                           config.camera.bodyPSensor.orientation);
+
+        const Sample sample = collect(noisySimulator, 1.15, 0.7, 0.07);
+        const myslam::domain::DynamicInitResult result = noisyInitializer.tryInitialize(sample.frames, sample.imu);
+        expectTrue(result.success, "dynamic initialization survives 2 px pixel noise");
+        if (!result.success)
+        {
+            std::printf("[noisy-init] detail=%s\n", result.detail.c_str());
+        }
+        if (result.success)
+        {
+            std::printf("[noisy-init] 内点=%zu 帧数=%zu\n", result.inliers, result.framesUsed);
+            expectTrue(result.inliers >= 8, "RANSAC keeps enough inliers to recover the pose under 2 px noise");
         }
     }
 

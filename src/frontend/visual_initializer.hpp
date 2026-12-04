@@ -95,8 +95,7 @@ namespace myslam::vio
               bodyFromCamera_(bodyFromCamera.normalized()),
               imu_(imu),
               K_((cv::Mat_<double>(3, 3) << intrinsics.pinholeFx(), 0.0, intrinsics.pinholeCx(), 0.0,
-                  intrinsics.pinholeFy(), intrinsics.pinholeCy(), 0.0, 0.0, 1.0)),
-              focal_(0.5 * (intrinsics.pinholeFx() + intrinsics.pinholeFy()))
+                  intrinsics.pinholeFy(), intrinsics.pinholeCy(), 0.0, 0.0, 1.0))
         {
         }
 
@@ -107,7 +106,7 @@ namespace myslam::vio
         {
             domain::DynamicInitResult result;
 
-            // 7 个未知量需要至少 3 个非首帧（9 个方程）。
+            // 6 个未知量（s、v0³、重力切平面两个方向）需要至少 3 个非首帧。
             if (frames.size() < 4)
             {
                 result.detail = std::format("帧数 {} 不足 4", frames.size());
@@ -150,15 +149,18 @@ namespace myslam::vio
             // ---------------------------------------------------------------
             // 2. 本质矩阵 -> 相对位姿
             // ---------------------------------------------------------------
-            // 阈值取 2 像素对应的归一化尺度：光流与像素噪声都在 1 px 量级，
-            // 1 px 的阈值会把噪声本身判成外点，内点率随噪声水平剧烈抖动。
-            const double ransacThreshold = 2.0 / std::max(1.0, focal_);
+            // 阈值单位是**像素**：findEssentialMat 的 7 参数重载是
+            //   (points1, points2, cameraMatrix, method, prob, threshold, mask)
+            // threshold 是「点到极线的最大像素距离」，prob 是 RANSAC 期望置信度。
+            // 旧代码把归一化阈值传给 prob、把 0.999 传给 threshold，等于拿 1%
+            // 置信度与 0.999 px 门限做稳健搜索，内点率系统性偏低。
+            const double ransacThresholdPx = 2.0;
             cv::Mat inlierMask;
             // 点序必须与 recoverPose、三角化三处一致：都用 (首帧, 末帧)。
             // 混用会让三角形的点在末帧系，而后面 PnP 又按首帧系解释位姿，
             // 两者相差一个未取逆的外参——症状是几乎全部点落在相机后方。
             const cv::Mat essential =
-                cv::findEssentialMat(pointsFirst, pointsLast, K_, cv::RANSAC, ransacThreshold, 0.999, inlierMask);
+                cv::findEssentialMat(pointsFirst, pointsLast, K_, cv::RANSAC, 0.999, ransacThresholdPx, inlierMask);
             if (essential.empty())
             {
                 result.detail = "本质矩阵求解失败（退化运动或匹配错误）";
@@ -174,6 +176,9 @@ namespace myslam::vio
             // 会在低视差（缓慢平移）场景下把本来可用的解挡在门外。
             if (inliers < 8 || cv::norm(translationDirection) < 1e-9)
             {
+                // 注：recoverPose 归一化后的 t 几乎总是单位长度，这条判据只在
+                // 退化到数值零时成立；真正的「基线太小」由下方三角化后的
+                // 深度/基线比与后续线性系统秩判定负责。
                 result.detail = std::format("位姿恢复失败：内点 {}/{}，平移模长 {:.2e}", inliers, pointsFirst.size(),
                                             cv::norm(translationDirection));
                 return result;
@@ -255,6 +260,29 @@ namespace myslam::vio
                 result.detail = std::format("三角化有效点 {} 个，不足 8（内点掩码 {} 个，深度为正 {} 个）",
                                             points3D.size(), maskedCount, positiveDepthCount);
                 return result;
+            }
+            // 深度/基线比退化判据。recoverPose 的平移是**单位向量**，所以三角化
+            // 出来的 z 天然以「基线」为单位；中位深度远超基线说明视差极小，
+            // 这一组点对后续 PnP 只会提供病态约束。旧代码用
+            // @c |t| < 1e-9 判基线退化——而 recoverPose 的 t 恒为单位长度，
+            // 那条判据永远不会成立。
+            {
+                std::vector<float> depths;
+                depths.reserve(points3D.size());
+                for (const cv::Point3f &point : points3D)
+                {
+                    depths.push_back(point.z);
+                }
+                const auto medianIt = depths.begin() + static_cast<std::ptrdiff_t>(depths.size() / 2);
+                std::nth_element(depths.begin(), medianIt, depths.end());
+                const double medianDepth = static_cast<double>(*medianIt);
+                constexpr double kMaxDepthBaselineRatio = 300.0;
+                if (medianDepth > kMaxDepthBaselineRatio)
+                {
+                    result.detail = std::format("三角化退化：中位深度/基线 {:.1f} > {:.1f}（视差过小）", medianDepth,
+                                                kMaxDepthBaselineRatio);
+                    return result;
+                }
             }
 
             // ---------------------------------------------------------------
@@ -375,10 +403,32 @@ namespace myslam::vio
                 std::size_t nextFrame = 1;
                 for (const domain::ImuSlice &slice : imu)
                 {
-                    const domain::KinematicState state = propagator.propagate(slice);
-                    // 判据用「切片覆盖到的时刻」= timestamp + dt，而不是样本起点。
-                    // 用起点会让最后一帧永远覆盖不到。
-                    const double coveredUntil = slice.sample.timestamp + slice.dt;
+                    // 窗口前缀必须在首帧处裁掉：调用方保留的 IMU 缓冲区比帧窗口
+                    // 长 0.5 s（pipeline 的 dynamicWindowSeconds + 0.5），而这里的
+                    // 传播器以 @c first.timestamp 为零速基线。不裁就是把这 0.5 s
+                    // 的真实运动当成「从 t0 开始积分」，每行多一个无自由项可吸收
+                    // 的常量位移（1 m/s² 时约 12 cm）。
+                    const double sliceFrom = std::isfinite(slice.from) ? slice.from : slice.sample.timestamp;
+                    const double sliceEnd = sliceFrom + slice.dt;
+                    if (!(slice.dt > 0.0) || sliceEnd <= first.timestamp + 1e-12)
+                    {
+                        continue;
+                    }
+                    domain::ImuSlice clipped = slice;
+                    if (sliceFrom < first.timestamp)
+                    {
+                        clipped.from = first.timestamp;
+                        clipped.dt = sliceEnd - first.timestamp;
+                    }
+                    else if (!std::isfinite(slice.from))
+                    {
+                        clipped.from = sliceFrom;
+                    }
+                    const domain::KinematicState state = propagator.propagate(clipped);
+                    // 覆盖判据必须用 @c from + dt（切片真实覆盖区间的终点），
+                    // 而不是 @c sample.timestamp + dt：跨帧切分的残余段起点是
+                    // 上一帧的截断点，用样本时刻会让终点倒退。
+                    const double coveredUntil = clipped.from + clipped.dt;
                     while (nextFrame < frames.size() && coveredUntil >= frames[nextFrame].timestamp - 1e-9)
                     {
                         displacement[nextFrame] = state.pose.position;
@@ -467,7 +517,10 @@ namespace myslam::vio
                             jacobian.col(axis) = (plus[k] - minus[k]) / (2.0 * kDelta);
                         }
                         normal += jacobian.transpose() * jacobian;
-                        rhs += jacobian.transpose() * base[k];
+                        // 高斯牛顿：r(bg) ≈ r(0) + J·bg = 0  ⇒  J·bg = -r(0)，
+                        // 正规方程右侧是 **-J转置·r(0)**。写成 +Jᵀr 会把解的符号
+                        // 整体翻过来（实测得 -真值），且模长检查只看大小、拦不住。
+                        rhs -= jacobian.transpose() * base[k];
                     }
                     const Eigen::LDLT<Eigen::Matrix3d> ldlt(normal);
                     if (ldlt.info() == Eigen::Success)
@@ -666,7 +719,15 @@ namespace myslam::vio
                 Eigen::Quaterniond::FromTwoVectors(upInCamera, domain::Vec3(0.0, 0.0, 1.0));
 
             result.state.timestamp = stamps[0];
-            result.state.pose = domain::Pose{worldFromCamera, domain::Vec3::Zero()};
+            // 世界系对齐得到的 @c worldFromCamera 是 **R_wc**，而状态契约要求
+            // @c World←Body。直接赋值等于把相机姿态当机体姿态：默认外参是
+            // 机 +X ↔ 相机 +Z 的 90° 安装，初始 roll/pitch 一下就错 90°，
+            // 与静止路径（按机体比力对齐）也不一致。正确式是 R_wb = R_wc·R_cb。
+            const Eigen::Quaterniond worldFromBody{
+                Eigen::Quaterniond(worldFromCamera.toRotationMatrix() * cameraFromBody)};
+            result.state.pose = domain::Pose{worldFromBody, domain::Vec3::Zero()};
+            // 速度是自由向量，而线性系统解出的 v0 定义在**首帧相机系**，
+            // 因此这里仍然乘 R_wc。
             result.state.velocity = worldFromCamera * velocityCamera;
             result.state.bias = estimatedBias;
 
@@ -720,7 +781,6 @@ namespace myslam::vio
         Eigen::Quaterniond bodyFromCamera_{Eigen::Quaterniond::Identity()};
         domain::ImuConfig imu_;
         cv::Mat K_;
-        double focal_;
     };
 
 } // namespace myslam::vio

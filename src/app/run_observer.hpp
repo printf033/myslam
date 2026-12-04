@@ -38,6 +38,9 @@ namespace myslam::vio
         std::size_t imuSamples{0};
         std::size_t resets{0};
         int keyframeId{0};
+        /// 可选：本帧估计器快照（路标与关键帧位姿）。观察者不得保存；
+        /// 为空表示调用方没提供（例如仿真路径或关闭了 3D 视图）。
+        const domain::EstimateSnapshot *snapshot{nullptr};
     };
 
     /**

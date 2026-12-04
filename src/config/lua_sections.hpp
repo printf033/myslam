@@ -46,6 +46,8 @@ namespace myslam::config
                               "k2",
                               "p1",
                               "p2",
+                              "k3",
+                              "k4",
                               "pinholeScale",
                               "imageWidth",
                               "imageHeight",
@@ -116,6 +118,10 @@ namespace myslam::config
                               "chi2Gating",
                               "chi2Multiplier",
                               "chi2Confidence",
+                              "outlierRevivalStreakThreshold",
+                              "outlierRevivalRatio",
+                              "outlierAuditPath",
+                              "outlierAuditAcceptedPerFrame",
                               "enableRansac",
                               "ransacThresholdSigma",
                               "ransacConfidence",
@@ -196,6 +202,9 @@ namespace myslam::config
             loadDouble(L, idx, kSection, "k2", -10.0, 10.0, cfg.camera.intrinsics.k2);
             loadDouble(L, idx, kSection, "p1", -10.0, 10.0, cfg.camera.intrinsics.p1);
             loadDouble(L, idx, kSection, "p2", -10.0, 10.0, cfg.camera.intrinsics.p2);
+            // equidistant 的 theta 多项式 3、4 次项（MEI 与针孔下忽略）
+            loadDouble(L, idx, kSection, "k3", -10.0, 10.0, cfg.camera.intrinsics.k3);
+            loadDouble(L, idx, kSection, "k4", -10.0, 10.0, cfg.camera.intrinsics.k4);
             // pinholeScale 与 fx / fy 同属几何硬前提：钳位会把“单位写错”
             // 静默洗成一个能跑但全错的焦距（1e-6 → 1e-3 → 虚拟焦距 0.46 px），
             // 因此同样不允许自动纠正。
@@ -257,6 +266,13 @@ namespace myslam::config
             loadDouble(L, idx, kSection, "chi2ShortCircuitRatio", 0.0, 10.0, cfg.vision.chi2ShortCircuitRatio);
             loadBool(L, idx, kSection, "chi2UseLandmarkCovariance", cfg.vision.chi2UseLandmarkCovariance);
             loadDouble(L, idx, kSection, "chi2Confidence", 0.5, 0.999999, cfg.vision.chi2Confidence);
+            // 0 合法：关闭外点标记撤销，退回「标记即永久」。
+            loadInteger(L, idx, kSection, "outlierRevivalStreakThreshold", 0, 1'000,
+                        cfg.vision.outlierRevivalStreakThreshold);
+            loadDouble(L, idx, kSection, "outlierRevivalRatio", 0.0, 1.0, cfg.vision.outlierRevivalRatio);
+            loadPath(L, idx, kSection, "outlierAuditPath", cfg.vision.outlierAuditPath);
+            loadInteger(L, idx, kSection, "outlierAuditAcceptedPerFrame", 0, 10'000,
+                        cfg.vision.outlierAuditAcceptedPerFrame);
             loadBool(L, idx, kSection, "enableRansac", cfg.vision.enableRansac);
             loadDouble(L, idx, kSection, "ransacThresholdSigma", 0.1, 100.0, cfg.vision.ransacThresholdSigma);
             loadDouble(L, idx, kSection, "ransacConfidence", 0.5, 0.999999, cfg.vision.ransacConfidence);
@@ -554,7 +570,7 @@ namespace myslam::config
 
             const int tableIdx = lua_gettop(L);
             checkUnknownKeys(L, tableIdx, kSection,
-                             {"model", "fx", "fy", "cx", "cy", "xi", "k1", "k2", "p1", "p2", "pinholeScale",
+                             {"model", "fx", "fy", "cx", "cy", "xi", "k1", "k2", "p1", "p2", "k3", "k4", "pinholeScale",
                               "imageWidth", "imageHeight", "source", "file"});
 
             // 内参来源：来源决定数值字段是否生效，因此先解析它。
@@ -598,6 +614,9 @@ namespace myslam::config
             loadDouble(L, tableIdx, kSection, "k2", -10.0, 10.0, cfg.k2);
             loadDouble(L, tableIdx, kSection, "p1", -10.0, 10.0, cfg.p1);
             loadDouble(L, tableIdx, kSection, "p2", -10.0, 10.0, cfg.p2);
+            // equidistant 的 theta 多项式 3、4 次项
+            loadDouble(L, tableIdx, kSection, "k3", -10.0, 10.0, cfg.k3);
+            loadDouble(L, tableIdx, kSection, "k4", -10.0, 10.0, cfg.k4);
             // 焦距、缩放与图像尺寸是几何链路的硬前提：越界时报错而非钳位，
             // 否则 fx=0 被钳到 1.0 会“表面合法、运行期崩”。
             valid = loadDoubleStrict(L, tableIdx, kSection, "fx", 1.0, 1e6, cfg.fx) && valid;
@@ -696,8 +715,27 @@ namespace myslam::config
                 const int tableIdx = lua_gettop(L);
                 constexpr std::string_view kSection = "dataset.viz";
                 checkUnknownKeys(L, tableIdx, kSection,
-                                 {"showWindow", "videoPath", "showUndistorted", "displayStride", "panelHeight",
-                                  "trailMaxPoints", "videoFps", "playbackRate"});
+                                 {"showWindow",
+                                  "videoPath",
+                                  "showUndistorted",
+                                  "displayStride",
+                                  "panelHeight",
+                                  "trailMaxPoints",
+                                  "videoFps",
+                                  "playbackRate",
+                                  "show3d",
+                                  "view3dWidth",
+                                  "denseDepthPath",
+                                  "viewDepthWidth",
+                                  "denseDepthMaxAge",
+                                  "showDensePointsInCloud",
+                                  "densePointStep",
+                                  "denseScaleMinSamples",
+                                  "denseScaleSmoothing",
+                                  "denseAccumulate",
+                                  "denseVoxelSize",
+                                  "denseMaxPoints",
+                                  "denseScaleResetRatio"});
 
                 loadBool(L, tableIdx, kSection, "showWindow", cfg.viz.showWindow);
                 loadPath(L, tableIdx, kSection, "videoPath", cfg.viz.videoPath);
@@ -710,6 +748,20 @@ namespace myslam::config
                 // 0 是合法值：表示跟随序列频率，由回放器用时间戳估算后填入
                 loadInteger(L, tableIdx, kSection, "videoFps", 0, 1'000, cfg.viz.videoFps);
                 loadDouble(L, tableIdx, kSection, "playbackRate", 0.0, 100.0, cfg.viz.playbackRate);
+                // 三维点云面板：宽度下限取 120，再窄就放不下状态文字。
+                loadBool(L, tableIdx, kSection, "show3d", cfg.viz.show3d);
+                loadInteger(L, tableIdx, kSection, "view3dWidth", 120, 4'000, cfg.viz.view3dWidth);
+                loadPath(L, tableIdx, kSection, "denseDepthPath", cfg.viz.denseDepthPath);
+                loadInteger(L, tableIdx, kSection, "viewDepthWidth", 80, 4'000, cfg.viz.viewDepthWidth);
+                loadDouble(L, tableIdx, kSection, "denseDepthMaxAge", 0.0, 1'000.0, cfg.viz.denseDepthMaxAge);
+                loadBool(L, tableIdx, kSection, "showDensePointsInCloud", cfg.viz.showDensePointsInCloud);
+                loadInteger(L, tableIdx, kSection, "densePointStep", 1, 64, cfg.viz.densePointStep);
+                loadInteger(L, tableIdx, kSection, "denseScaleMinSamples", 1, 10'000, cfg.viz.denseScaleMinSamples);
+                loadDouble(L, tableIdx, kSection, "denseScaleSmoothing", 0.0, 1.0, cfg.viz.denseScaleSmoothing);
+                loadBool(L, tableIdx, kSection, "denseAccumulate", cfg.viz.denseAccumulate);
+                loadDouble(L, tableIdx, kSection, "denseVoxelSize", 0.001, 10.0, cfg.viz.denseVoxelSize);
+                loadInteger(L, tableIdx, kSection, "denseMaxPoints", 1'000, 100'000'000, cfg.viz.denseMaxPoints);
+                loadDouble(L, tableIdx, kSection, "denseScaleResetRatio", 0.0, 10.0, cfg.viz.denseScaleResetRatio);
             }
             else if (!lua_isnil(L, -1))
             {

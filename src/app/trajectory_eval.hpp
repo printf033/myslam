@@ -4,13 +4,13 @@
  * @file trajectory_eval.hpp
  * @brief 轨迹读取与绝对轨迹误差（ATE）评估。
  *
- * 回放器只把轨迹写进 TUM 文件；本文件负责把它读回来、与真值按时间关联、
- * 做 SE(3) 对齐（Umeyama，不估尺度）并给出误差统计。TUM RGB-D 自带
- * 运动捕捉真值，因此这条路径能给出量化结论；rosbag 系列没有真值，用不上。
+ * 回放器只把轨迹写进 TUM 轨迹文件格式（`t x y z qx qy qz qw`，与具体数据集
+ * 无关）；本文件负责把它读回来、与真值按时间关联、做 SE(3) 对齐（Umeyama，
+ * 不估尺度）并给出误差统计。数据集自带真值时这条路径能给出量化结论；
+ * rosbag 系列没有真值，用不上。
  */
 
 #include "domain/types.hpp"
-#include "sensor/tum_dataset.hpp"
 #include <Eigen/Dense>
 #include <algorithm>
 #include <charconv>
@@ -312,7 +312,7 @@ namespace myslam::app
      * @param toleranceRatio 端点匹配容差（相对 @p segmentLength）；找不到合理端点就跳过该段
      */
     inline RpeMetrics evaluateRpe(const std::vector<TrackSample> &estimated,
-                                  const std::vector<dataset::GroundTruthPose> &reference, double maxDiffSeconds,
+                                  const std::vector<domain::GroundTruthPose> &reference, double maxDiffSeconds,
                                   double segmentLength, double toleranceRatio = 0.25)
     {
         RpeMetrics metrics;
@@ -331,8 +331,8 @@ namespace myslam::app
         {
             const auto it =
                 std::lower_bound(reference.begin(), reference.end(), sample.timestamp,
-                                 [](const dataset::GroundTruthPose &pose, double t) { return pose.timestamp < t; });
-            const dataset::GroundTruthPose *best = nullptr;
+                                 [](const domain::GroundTruthPose &pose, double t) { return pose.timestamp < t; });
+            const domain::GroundTruthPose *best = nullptr;
             double bestDiff = maxDiffSeconds;
             if (it != reference.end() && std::abs(it->timestamp - sample.timestamp) <= bestDiff)
             {
@@ -471,7 +471,7 @@ namespace myslam::app
      * @param maxDiffSeconds 时间关联阈值
      */
     inline AteMetrics evaluateAte(const std::vector<TrackSample> &estimated,
-                                  const std::vector<dataset::GroundTruthPose> &reference, double maxDiffSeconds)
+                                  const std::vector<domain::GroundTruthPose> &reference, double maxDiffSeconds)
     {
         AteMetrics metrics;
         if (estimated.empty() || reference.empty())
@@ -492,8 +492,8 @@ namespace myslam::app
         {
             const auto it =
                 std::lower_bound(reference.begin(), reference.end(), sample.timestamp,
-                                 [](const dataset::GroundTruthPose &pose, double t) { return pose.timestamp < t; });
-            const dataset::GroundTruthPose *best = nullptr;
+                                 [](const domain::GroundTruthPose &pose, double t) { return pose.timestamp < t; });
+            const domain::GroundTruthPose *best = nullptr;
             double bestDiff = maxDiffSeconds;
             if (it != reference.end() && std::abs(it->timestamp - sample.timestamp) <= bestDiff)
             {
@@ -623,7 +623,7 @@ namespace myslam::app
     /**
      * @brief 一行评估结果（LaTeX 表行）
      *
-     * 下划线转义：序列名里通常带 @c _ （如 @c rgbd_dataset_freiburg1_desk），
+     * 下划线转义：序列名里通常带 @c _ （如 @c dataset-room1_512_16），
      * 不转义会让 LaTeX 编译失败。
      */
     [[nodiscard]] inline std::string toLatexRow(std::string_view label, const AteMetrics &ate,

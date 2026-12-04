@@ -470,7 +470,11 @@ int main(int argc, char **argv)
     {
         // 观测模型必须与流水线一致：先按配置构造一个流水线取得估计器声明的模型
         myslam::vio::VioPipeline probe(vioConfig);
-        observer = std::make_unique<myslam::viz::ReplayObserver>(runConfig.viz, intrinsics, probe.observationModel());
+        // 传 vioConfig：稠密点云反投影需要真实的相机-IMU 外参，
+        // 用默认外参会让点云整体歪掉。
+        observer =
+            std::make_unique<myslam::viz::ReplayObserver>(runConfig.viz, intrinsics, probe.observationModel(),
+                                                          std::vector<myslam::domain::GroundTruthPose>{}, &vioConfig);
     }
     // system.timingCsv 之前没有消费者：配置里写了路径、解析进了
     // SystemConfig，但回放器拿不到它，分段耗时永远只存在于一条日志里。

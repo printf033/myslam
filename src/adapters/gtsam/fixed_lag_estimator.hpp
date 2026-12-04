@@ -22,7 +22,9 @@
 #include "adapters/gtsam/types.hpp"
 #include "domain/camera_model.hpp"
 #include "domain/config.hpp"
+#include "domain/geometry.hpp"
 #include "domain/health_monitor.hpp"
+#include "domain/outlier_revival.hpp"
 #include "domain/ports.hpp"
 #include "domain/status.hpp"
 #include "domain/types.hpp"
@@ -35,6 +37,7 @@
 #include <cmath>
 #include <deque>
 #include <format>
+#include <fstream>
 #include <gtsam/geometry/Cal3_S2.h>
 #include <gtsam/geometry/Point2.h>
 #include <gtsam/geometry/Point3.h>
@@ -80,8 +83,10 @@ namespace myslam::adapters
             : config_(config),
               camera_(std::move(camera)),
               pinhole_(dynamic_cast<const domain::IPinholeCalibration *>(camera_.get())),
+              outlierRevival_(config.vision.outlierRevivalStreakThreshold),
               healthMonitor_(config.health)
         {
+            openOutlierAudit();
             if (!camera_ || pinhole_ == nullptr)
             {
                 mylog::error("[gtsam后端] 相机模型 '{}' 不提供针孔标定（IPinholeCalibration）；"
@@ -251,6 +256,36 @@ namespace myslam::adapters
             integrate(imu);
 
             const int prevKfId = windowKeyframes_.back();
+
+            // 预积分时长必须与两个关键帧的时间差一致。
+            //
+            // CombinedImuFactor 只认 pim_->deltaTij()：若 IMU 流尾部缺失，
+            // 同步器不会置 gapDetected（它只在后续样本到达时才判断档），
+            // 切片会短一截而被静默送进因子图——积分少算一段，零偏被迫代偿，
+            // 而残差仍然「看起来正常」。这里把它变成显式失败。
+            {
+                const auto prevStampIt = keyframeTimestamps_.find(prevKfId);
+                if (prevStampIt != keyframeTimestamps_.end())
+                {
+                    const double expectedDt = keyframe.timestamp - prevStampIt->second;
+                    const double integratedDt = pim_->deltaTij();
+                    const double tolerance =
+                        std::max(3.0 / std::max(1.0, config_.imu.rateHz), 1e-3 * std::max(1.0, std::abs(expectedDt)));
+                    if (std::abs(integratedDt - expectedDt) > tolerance)
+                    {
+                        ++imuDurationMismatches_;
+                        mylog::warn("[IMU预积分] KF #{}: 积分时长 {:.4f}s 与关键帧间隔 {:.4f}s 相差 {:.4f}s"
+                                    "（容差 {:.4f}s），拒绝本帧以避免错误先验（累计 {} 次）",
+                                    keyframe.id, integratedDt, expectedDt, integratedDt - expectedDt, tolerance,
+                                    imuDurationMismatches_);
+                        domain::StepResult result;
+                        result.status = domain::StepStatus::SKIPPED;
+                        result.detail = "IMU 积分时长与关键帧间隔不一致（采集空洞或窗口未覆盖）";
+                        return result;
+                    }
+                }
+            }
+
             const ::gtsam::NavState propState = seedKeyframe(keyframe.id, prevKfId);
             const PreOptGate gate = gatePreOptimization(keyframe.id, keyframe.observations, propState.pose());
 
@@ -266,7 +301,7 @@ namespace myslam::adapters
 
             const std::size_t visualFactorCount = addVisualFactors(keyframe.id, keyframe.observations, gate, propState);
             const ::gtsam::FixedLagSmoother::KeyTimestampMap timestamps =
-                buildTimestamps(keyframe.id, keyframe.timestamp, keyframe.observations);
+                buildTimestamps(keyframe.id, keyframe.timestamp, keyframe.observations, gate);
 
             const SolveOutcome solve = solveKeyframe(keyframe.id, keyframe.timestamp, timestamps);
             if (!solve.ok)
@@ -329,8 +364,17 @@ namespace myslam::adapters
 
             try
             {
-                markOutliersPostOptimization(keyframe.id, keyframe.observations, optPose, result.poseCovariance);
+                markOutliersPostOptimization(keyframe.id, keyframe.timestamp, keyframe.observations, optPose,
+                                             result.poseCovariance);
                 applyBiasFeedback(keyframe.id, optBias);
+                // 窗口推进、观测基线与时间戳必须**原子**提交。
+                //
+                // 旧实现先 push 窗口再写 baseline：后处理链中间任意一抛就留下
+                // 「prevKfId = 本帧、previousObservations_ = 上一帧」的错位状态，
+                // 下一帧三角化会拿错配的（位姿，观测）对，基线几乎为零。
+                // 现在先写 baseline，最后一步才推进窗口。
+                previousObservations_.assign(keyframe.observations.begin(), keyframe.observations.end());
+                keyframeTimestamps_[keyframe.id] = keyframe.timestamp;
                 marginalize(keyframe.id, solve.smootherResult);
                 updateHealth(visualFactorCount);
             }
@@ -344,9 +388,6 @@ namespace myslam::adapters
                 result.detail = std::string("后处理失败: ") + error.what();
                 return result;
             }
-
-            previousObservations_.assign(keyframe.observations.begin(), keyframe.observations.end());
-            keyframeTimestamps_[keyframe.id] = keyframe.timestamp;
 
             result.status = domain::StepStatus::OK;
             // 恢复语义由估计器表达，而不是由编排层猜：
@@ -433,7 +474,8 @@ namespace myslam::adapters
 
         [[nodiscard]] domain::EstimatorDiagnostics diagnostics() const override
         {
-            return {zuptCount_, recoveredFrames_, static_cast<std::size_t>(triangulatedLandmarks_.size())};
+            return {zuptCount_, recoveredFrames_, static_cast<std::size_t>(triangulatedLandmarks_.size()),
+                    revivedLandmarks_};
         }
 
     private:
@@ -500,6 +542,7 @@ namespace myslam::adapters
             landmarkAnchors_.clear();
             outlierLandmarks_.clear();
             outlierStreak_.clear();
+            outlierRevival_.reset();
             landmarkObsCount_.clear();
             keyframeTimestamps_.clear();
             currentEstimate_.clear();
@@ -510,6 +553,9 @@ namespace myslam::adapters
             healthMonitor_.reset();
             recoveredFrames_ = 0;
             zuptCount_ = 0;
+            revivedLandmarks_ = 0;
+            depthOutOfRangeCount_ = 0;
+            imuDurationMismatches_ = 0;
         }
 
         /// 把关键帧区间批量送进预积分器，并维护 ZUPT 的近期样本窗口
@@ -519,6 +565,15 @@ namespace myslam::adapters
             for (const domain::ImuSlice &slice : imu)
             {
                 pim_->integrateMeasurement(toGtsam(slice.sample.accel), toGtsam(slice.sample.gyro), slice.dt);
+                // 按**切片终点**去重：失败帧的窗口会被编排层原样保留并再次送进来
+                // （pipeline 只在 OK 时清空 imuWindow_），无条件 push 会让同一段
+                // IMU 进 recentImu_ 两遍。均值虽不变，方差却被压到 1/2，
+                // isStationary() 因此更容易通过 → ZUPT 更激进（只会往错的一边错）。
+                const double sliceEnd = (std::isfinite(slice.from) ? slice.from : slice.sample.timestamp) + slice.dt;
+                if (!recentImu_.empty() && sliceEnd <= recentImu_.back().timestamp + 1e-12)
+                {
+                    continue;
+                }
                 recentImu_.push_back(slice.sample);
             }
             while (!recentImu_.empty() &&
@@ -567,9 +622,11 @@ namespace myslam::adapters
 
                 double residualPx = 0.0;
                 bool geometricallyValid = true;
+                bool depthOutOfRange = false;
                 if (ptC.z() < config_.vision.minLandmarkDepth || ptC.z() > config_.vision.maxLandmarkDepth)
                 {
                     geometricallyValid = false;
+                    depthOutOfRange = true;
                 }
                 else if (const auto predictedUv = camera_->project(fromGtsam(ptC)); predictedUv.has_value())
                 {
@@ -583,6 +640,22 @@ namespace myslam::adapters
                 if (!geometricallyValid)
                 {
                     gate.geometricallyInvalid.insert(observation.id);
+                    // 深度越界不能只是「跳过」：逆深度参数化下 rho 没有上限，
+                    // 路标会被优化到 maxLandmarkDepth 以外，于是它在**每一帧**
+                    // 都被判几何无效、再也建不了因子，却仍占着窗口——静默失活。
+                    // 把「深度越界」与「不可投影」分开计数，让这种情况重新三角化
+                    // （从 triangulatedLandmarks_ 里摘掉，下一帧按新观测重建）。
+                    if (depthOutOfRange)
+                    {
+                        ++depthOutOfRangeCount_;
+                        triangulatedLandmarks_.erase(observation.id);
+                        landmarkAnchors_.erase(observation.id);
+                        landmarkObsCount_.erase(observation.id);
+                        mylog::debug("[外点门控] 特征点 #{}: 深度越界 ({:.3f} m 不在 [{:.2f}, {:.2f}])，"
+                                     "已摘除以便重新三角化",
+                                     observation.id, ptC.z(), config_.vision.minLandmarkDepth,
+                                     config_.vision.maxLandmarkDepth);
+                    }
                     continue;
                 }
 
@@ -927,11 +1000,13 @@ namespace myslam::adapters
             const auto worldRay = [&K](const ::gtsam::Pose3 &tWc, const ::gtsam::Point2 &uv)
             {
                 const Eigen::Vector3d xn((uv.x() - K(0, 2)) / K(0, 0), (uv.y() - K(1, 2)) / K(1, 1), 1.0);
-                return (tWc.rotation().matrix().transpose() * xn).normalized();
+                // 相机系 → 世界系是正向旋转（左乘 R_wc）。这一约定统一在
+                // domain::worldRayDirection 里定义，避免各处手写时把 R 写成 Rᵀ。
+                return domain::worldRayDirection(fromGtsam(tWc), domain::Vec3(xn));
             };
-            const Eigen::Vector3d r1 = worldRay(tWc1, p1);
-            const Eigen::Vector3d r2 = worldRay(tWc2, p2);
-            return std::acos(std::clamp(r1.dot(r2), -1.0, 1.0)) * 180.0 / std::numbers::pi;
+            const domain::Vec3 r1 = worldRay(tWc1, p1);
+            const domain::Vec3 r2 = worldRay(tWc2, p2);
+            return domain::angleBetweenDeg(r1, r2);
         }
 
         std::size_t addVisualFactors(domain::KeyframeId currentKfId, std::span<const domain::Observation> observations,
@@ -1006,9 +1081,9 @@ namespace myslam::adapters
             return visualFactorCount;
         }
 
-        ::gtsam::FixedLagSmoother::KeyTimestampMap
-        buildTimestamps(domain::KeyframeId currentKfId, double timestamp,
-                        std::span<const domain::Observation> observations) const
+        ::gtsam::FixedLagSmoother::KeyTimestampMap buildTimestamps(domain::KeyframeId currentKfId, double timestamp,
+                                                                   std::span<const domain::Observation> observations,
+                                                                   const PreOptGate &gate) const
         {
             ::gtsam::FixedLagSmoother::KeyTimestampMap timestamps;
             timestamps[X(currentKfId)] = timestamp;
@@ -1018,8 +1093,13 @@ namespace myslam::adapters
             {
                 const bool landmarkInGraph =
                     currentEstimate_.exists(L(observation.id)) || newValues_.exists(L(observation.id));
-                if (triangulatedLandmarks_.contains(observation.id) && !outlierLandmarks_.contains(observation.id) &&
-                    landmarkInGraph)
+                // 被门控拒绝的观测本帧不建因子，因此也不该刷新它的时间戳——
+                // 否则一个已被完全拒绝的路标会永不过期，窗口里留下一批
+                // 「长期无新因子但一直存活」的变量，边缘化时机与观测驱动脱钩。
+                const bool usedByFactor =
+                    !gate.gatedOut.contains(observation.id) && !gate.geometricallyInvalid.contains(observation.id);
+                if (usedByFactor && triangulatedLandmarks_.contains(observation.id) &&
+                    !outlierLandmarks_.contains(observation.id) && landmarkInGraph)
                 {
                     timestamps[L(observation.id)] = timestamp;
                 }
@@ -1085,6 +1165,16 @@ namespace myslam::adapters
                 anchorPose = currentEstimate_.at<::gtsam::Pose3>(X(anchor));
                 anchorVel = currentEstimate_.at<::gtsam::Vector3>(V(anchor));
             }
+            // 锚点的值对应**它自己的时刻**：X(anchor) 是 currentEstimate_ 里该关键帧
+            // 的后验，latestNavState_ 则属于 latestTimestamp_。若把它们配到当前失败帧
+            // 的 timestamp 上，等于凭空声明「锚点在那个时刻就是这个位姿」——缺失
+            // 一次 v·Δt 传播（Δt 可达秒级，偏差 0.45 m 量级），而这个错位还会被
+            // recoveryPoseSigma 先验固化成一定可信的约束。
+            double anchorTime = latestTimestamp_;
+            if (const auto stampIt = keyframeTimestamps_.find(anchor); stampIt != keyframeTimestamps_.end())
+            {
+                anchorTime = stampIt->second;
+            }
 
             createSmoother();
 
@@ -1107,9 +1197,9 @@ namespace myslam::adapters
             anchorValues.insert(X(anchor), anchorPose);
             anchorValues.insert(V(anchor), anchorVel);
             anchorValues.insert(B(anchor), toGtsam(currentBias_));
-            anchorTimestamps[X(anchor)] = timestamp;
-            anchorTimestamps[V(anchor)] = timestamp;
-            anchorTimestamps[B(anchor)] = timestamp;
+            anchorTimestamps[X(anchor)] = anchorTime;
+            anchorTimestamps[V(anchor)] = anchorTime;
+            anchorTimestamps[B(anchor)] = anchorTime;
 
             try
             {
@@ -1136,6 +1226,7 @@ namespace myslam::adapters
             landmarkAnchors_.clear();
             outlierLandmarks_.clear();
             outlierStreak_.clear();
+            outlierRevival_.reset();
             landmarkObsCount_.clear();
             // 刻意保留 previousObservations_：它属于锚点关键帧，而锚点仍在
             // 窗口里。清空它会让恢复后的下一个关键帧无处可比，三角化被整体
@@ -1147,7 +1238,7 @@ namespace myslam::adapters
             return true;
         }
 
-        void markOutliersPostOptimization(domain::KeyframeId currentKfId,
+        void markOutliersPostOptimization(domain::KeyframeId currentKfId, double timestamp,
                                           std::span<const domain::Observation> observations,
                                           const ::gtsam::Pose3 &optPose, const domain::PoseCovariance &poseCovariance)
         {
@@ -1163,12 +1254,58 @@ namespace myslam::adapters
             const double chi2LimitNew = config_.vision.chi2MultiplierNew * chi2Quantile;
             int chi2Fallbacks = 0;
             int chi2Rejections = 0;
+            int revivedOutliers = 0;
+            int acceptedLogged = 0;
+
+            // 帧内残差中位数：本帧位姿「整体贴不贴」的代理量。
+            // 它让审计能在不依赖真值的情况下回答一个关键问题：某个观测残差
+            // 大，是因为位姿整体偏了（全帧都大），还是因为这个观测/路标本身
+            // 有问题（其余观测都小）？没有这个基线，任何「剔除是否正确」的
+            // 判断都会把位姿误差和观测误差混为一谈。
+            std::vector<double> frameResiduals;
+            frameResiduals.reserve(observations.size());
+            for (const domain::Observation &probe : observations)
+            {
+                if (!triangulatedLandmarks_.contains(probe.id) || !currentEstimate_.exists(L(probe.id)))
+                {
+                    continue;
+                }
+                ::gtsam::Point3 probeW;
+                if (!landmarkWorldPosition(probe.id, probeW))
+                {
+                    continue;
+                }
+                const ::gtsam::Point3 probeC = optCamPose.transformTo(probeW);
+                if (probeC.z() < config_.vision.minLandmarkDepth || probeC.z() > config_.vision.maxLandmarkDepth)
+                {
+                    continue;
+                }
+                if (const auto probeUv = camera_->project(fromGtsam(probeC)); probeUv.has_value())
+                {
+                    frameResiduals.push_back((*probeUv - probe.uv).norm());
+                }
+            }
+            double frameResidualMedian = 0.0;
+            if (!frameResiduals.empty())
+            {
+                const auto mid = frameResiduals.begin() + static_cast<std::ptrdiff_t>(frameResiduals.size() / 2);
+                std::nth_element(frameResiduals.begin(), mid, frameResiduals.end());
+                frameResidualMedian = *mid;
+            }
 
             for (const domain::Observation &observation : observations)
             {
-                if (!triangulatedLandmarks_.contains(observation.id) || outlierLandmarks_.contains(observation.id) ||
-                    !currentEstimate_.exists(L(observation.id)) ||
-                    landmarkObsCount_[observation.id] < config_.vision.landmarkGateWarmupObs)
+                // 已标记外点的路标不再进入因子构建，坐标因此停止更新。但它仍
+                // 可能被当前帧观测到——这是判断「当初标记是否判错」的唯一证据。
+                // 撤销探测走独立分支，不参与下面的判定链。
+                const bool alreadyOutlier = outlierLandmarks_.contains(observation.id);
+
+                if (!triangulatedLandmarks_.contains(observation.id) || !currentEstimate_.exists(L(observation.id)))
+                {
+                    continue;
+                }
+                // 撤销路标不再累积观测计数（因子已不建），保护期对它无意义。
+                if (!alreadyOutlier && landmarkObsCount_[observation.id] < config_.vision.landmarkGateWarmupObs)
                 {
                     continue;
                 }
@@ -1193,6 +1330,12 @@ namespace myslam::adapters
                     continue;
                 }
 
+                if (alreadyOutlier)
+                {
+                    probeOutlierRevival(observation.id, residualPx, revivedOutliers);
+                    continue;
+                }
+
                 // 硬门限优先：统计门控也拦不住的东西（错误匹配到完全
                 // 别的物体）必须先被几何拿掉。
                 if (residualPx > config_.vision.maxReprojectionErrorHard)
@@ -1200,6 +1343,7 @@ namespace myslam::adapters
                     outlierLandmarks_.insert(observation.id);
                     outlierStreak_.erase(observation.id);
                     postOptOutliers++;
+                    recordOutlierAudit(timestamp, observation, optPose, ptW, residualPx, frameResidualMedian, "hard");
                     mylog::warn("[外点剔除] 特征点 #{} 优化后重投影残差 {:.2f} px 超硬门限 {:.2f} px，已标记为外点",
                                 observation.id, residualPx, config_.vision.maxReprojectionErrorHard);
                     continue;
@@ -1222,6 +1366,15 @@ namespace myslam::adapters
                     if (!decisionInPlay)
                     {
                         outlierStreak_.erase(observation.id);
+                        // 短路分支必须同样进对照组：这里才是「残差明显小、
+                        // 无需复核」的好观测。只记录走到复核后的观测，会让
+                        // 对照组全是 8–15 px 的边缘样本，分离度分析随之失真。
+                        if (acceptedLogged < config_.vision.outlierAuditAcceptedPerFrame)
+                        {
+                            recordOutlierAudit(timestamp, observation, optPose, ptW, residualPx, frameResidualMedian,
+                                               "accepted");
+                            ++acceptedLogged;
+                        }
                         continue;
                     }
 
@@ -1254,6 +1407,12 @@ namespace myslam::adapters
                 if (!exceeded)
                 {
                     outlierStreak_.erase(observation.id);
+                    if (acceptedLogged < config_.vision.outlierAuditAcceptedPerFrame)
+                    {
+                        recordOutlierAudit(timestamp, observation, optPose, ptW, residualPx, frameResidualMedian,
+                                           "accepted");
+                        ++acceptedLogged;
+                    }
                     continue;
                 }
 
@@ -1266,6 +1425,7 @@ namespace myslam::adapters
                     outlierLandmarks_.insert(observation.id);
                     outlierStreak_.erase(observation.id);
                     postOptOutliers++;
+                    recordOutlierAudit(timestamp, observation, optPose, ptW, residualPx, frameResidualMedian, "soft");
                     mylog::warn("[外点剔除] 特征点 #{} 连续 {} 帧超限，已标记为外点", observation.id,
                                 config_.vision.outlierStreakThreshold);
                 }
@@ -1282,6 +1442,104 @@ namespace myslam::adapters
             {
                 mylog::warn("[外点处理] KF #{} 优化后共标记 {} 个外点观测", currentKfId, postOptOutliers);
             }
+            if (revivedOutliers > 0)
+            {
+                mylog::info("[外点撤销] KF #{} 共 {} 个已标记外点的路标恢复参与优化", currentKfId, revivedOutliers);
+            }
+        }
+
+        /**
+         * @brief 撤销探测：已标记外点的路标是否已重新自洽
+         *
+         * @par 为什么需要它
+         *
+         * 被标记外点的路标不再建因子，坐标从此冻结。若当初的标记是错的
+         * （弱视差下深度未收敛、瞬时遮挡、χ² 因协方差偏小而误杀），这个
+         * 错误没有自愈路径——路标既不被优化，也不被重新检验，只能等它
+         * 随窗口滑出被删除。把标记从终态改回「待观察」，是在不引入额外
+         * 求解的前提下唯一的修复手段。
+         *
+         * @par 为什么只用像素残差
+         *
+         * 取一次路标边际协方差要一次贝叶斯树回代（实测约 1 ms）。撤销
+         * 是自愈路径而非主判定，每个外点路标每帧都付出这个代价不合算。
+         * 像素残差已经能区分「系统性错配」与「重新对齐」，而误杀的代价
+         * 主要是永久丢点，不是精度。
+         *
+         * @par 边界行为
+         *
+         * - 阈值 <= 0：关闭撤销，退回「标记即永久」的旧行为。
+         * - 投影失败（深度越界 / 不可投影）：既不加分也不清零。几何暂时
+         *   不可投影不是「证据反向」，用清零去惩罚它会把可恢复的路标
+         *   反复重置。
+         * - 残差超限：清零计数。这是真正的反向证据。
+         * - 两个门限之间：滞留带宽，保持现状。撤销门限刻意严于标记门限
+         *   （@c outlierRevivalRatio，默认 0.5 → 8 px 标记 / 4 px 撤销），
+         *   否则残差在 8 px 附近抖动的路标会周期性翻转。
+         */
+        /**
+         * @brief 打开外点审计日志并写表头
+         *
+         * 只写决策现场，不做任何判定——审计的正确性完全由离线脚本用真值
+         * 负责。这样估计器不需要知道真值的存在，审计口径也能随时收紧而
+         * 不必重新编译或重跑。
+         */
+        void openOutlierAudit()
+        {
+            if (config_.vision.outlierAuditPath.empty())
+            {
+                return;
+            }
+            auditStream_.open(config_.vision.outlierAuditPath, std::ios::out | std::ios::trunc);
+            if (!auditStream_)
+            {
+                mylog::warn("[外点审计] 无法打开 {}，审计关闭", config_.vision.outlierAuditPath.string());
+                return;
+            }
+
+            // 外参写进注释行：离线脚本需要它把体位姿复合成相机位姿才能重投影。
+            const domain::Pose &bps = config_.camera.bodyPSensor;
+            auditStream_ << std::format("# bodyPSensor pos={:.9f},{:.9f},{:.9f} quat={:.9f},{:.9f},{:.9f},{:.9f}\n",
+                                        bps.position.x(), bps.position.y(), bps.position.z(), bps.orientation.x(),
+                                        bps.orientation.y(), bps.orientation.z(), bps.orientation.w());
+            // 门限也写进去：离线核验残差时需要知道当时的判定标准。
+            auditStream_ << std::format("# softLimit={:.6f} hardLimit={:.6f} streak={}\n",
+                                        config_.vision.maxReprojectionError, config_.vision.maxReprojectionErrorHard,
+                                        config_.vision.outlierStreakThreshold);
+            auditStream_ << "t,landmark_id,u,v,px,py,pz,qx,qy,qz,qw,lx,ly,lz,residual_px,frame_median_px,path\n";
+            mylog::info("[外点审计] 决策现场写入 {}", config_.vision.outlierAuditPath.string());
+        }
+
+        /// 记录一次外点标记事件（仅当审计开启）
+        void recordOutlierAudit(double timestamp, const domain::Observation &observation,
+                                const ::gtsam::Pose3 &bodyPose, const ::gtsam::Point3 &landmarkWorld, double residualPx,
+                                double frameMedianPx, const char *path)
+        {
+            if (!auditStream_.is_open())
+            {
+                return;
+            }
+            const ::gtsam::Quaternion q = bodyPose.rotation().toQuaternion();
+            auditStream_ << std::format("{:.6f},{},{:.4f},{:.4f},{:.6f},{:.6f},{:.6f},{:.6f},{:.6f},{:.6f},{:.6f},"
+                                        "{:.6f},{:.6f},{:.6f},{:.4f},{:.6f},{}\n",
+                                        timestamp, observation.id, observation.uv.x(), observation.uv.y(), bodyPose.x(),
+                                        bodyPose.y(), bodyPose.z(), q.x(), q.y(), q.z(), q.w(), landmarkWorld.x(),
+                                        landmarkWorld.y(), landmarkWorld.z(), residualPx, frameMedianPx, path);
+        }
+
+        void probeOutlierRevival(domain::LandmarkId id, double residualPx, int &revived)
+        {
+            const double clearLimit = config_.vision.maxReprojectionError;
+            const double reviveLimit = config_.vision.outlierRevivalRatio * clearLimit;
+            if (!outlierRevival_.observe(id, residualPx, reviveLimit, clearLimit))
+            {
+                return;
+            }
+            outlierLandmarks_.erase(id);
+            ++revived;
+            ++revivedLandmarks_;
+            mylog::info("[外点撤销] 特征点 #{} 连续 {} 帧残差回落到 {:.2f} px，恢复参与优化", id,
+                        outlierRevival_.threshold(), residualPx);
         }
 
         /**
@@ -1309,6 +1567,19 @@ namespace myslam::adapters
          * @param landmarkCovariance 路标世界系位置协方差。提供时计入 S：
          *        缺它会让 S 偏小、χ² 偏大，把「深度尚未收敛」的正确观测
          *        当成外点剔除。为 @c nullopt 时退回只用位姿协方差。
+         *
+         * @warning 这里用的是**边缘**协方差，S 因此是一个偏大的上界。
+         *
+         * 位姿与路标共享同一段全局漂移，二者在窗口内高度相关；完整形式是
+         * `S = J·P_joint·Jᵀ + R`（含交叉项 `H·P_XL·H_lmᵀ`）。相加减掉交叉
+         * 项会让 S 变小、χ² 变大、门控变严。忽略交叉项的方向是**过松**
+         * （不会误杀），这是有意的保守选择。
+         *
+         * 之所以不取联合边际：`IncrementalFixedLagSmoother` 只暴露
+         * `marginalCovariance(key)`，没有 `jointMarginalCovariance`。要拿到
+         * 交叉项必须绕过它的公开接口。若将来上游提供联合接口，这里应改成
+         * 单次 `jointMarginalCovariance({X, L})`。当前 `chi2Multiplier`
+         * 又把门限放大若干倍，实际效果是「只在明显偏离时才拒绝」。
          */
         [[nodiscard]] std::optional<double>
         chi2ResidualSquared(const ::gtsam::Pose3 &tWb, const ::gtsam::Point3 &ptW, const domain::Vec2 &measuredUv,
@@ -1409,6 +1680,7 @@ namespace myslam::adapters
                         landmarkAnchors_.erase(id);
                         outlierLandmarks_.erase(id);
                         outlierStreak_.erase(id);
+                        outlierRevival_.forget(id);
                         landmarkObsCount_.erase(id);
                     }
                     else if (symbol.chr() == 'x')
@@ -1581,6 +1853,8 @@ namespace myslam::adapters
         std::unordered_map<domain::LandmarkId, ::gtsam::Pose3> landmarkAnchors_;
         std::unordered_set<domain::LandmarkId> outlierLandmarks_;
         std::unordered_map<domain::LandmarkId, int> outlierStreak_;
+        /// 外点标记的撤销判定（纯逻辑，见 domain/outlier_revival.hpp）
+        domain::OutlierRevival outlierRevival_;
         std::unordered_map<domain::LandmarkId, int> landmarkObsCount_;
 
         domain::HealthMonitor healthMonitor_;
@@ -1589,6 +1863,14 @@ namespace myslam::adapters
         std::size_t recoveredFrames_{0};
         std::deque<domain::ImuSample> recentImu_;
         std::size_t zuptCount_{0};
+        /// 因深度越界被摘除、等待重新三角化的路标次数（诊断用）
+        std::size_t depthOutOfRangeCount_{0};
+        /// IMU 积分时长与关键帧间隔不一致而被拒绝的帧数（诊断用）
+        std::size_t imuDurationMismatches_{0};
+        /// 撤销外点标记的累计次数（诊断用，不参与任何算法分支）
+        std::size_t revivedLandmarks_{0};
+        /// 外点审计日志；未配置路径时保持关闭
+        std::ofstream auditStream_;
     };
 
 } // namespace myslam::adapters

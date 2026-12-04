@@ -8,10 +8,10 @@
  *   - `showWindow`：OpenCV 窗口实时显示（需要 DISPLAY，按 q/ESC 退出）；
  *   - `videoPath`：把同样画面编码写入视频文件，便于回看与分享。
  *
- * 画面布局：上方左半是原始鱼眼图（叠加原始像素坐标的特征点与 MEI 有效视场
- * 轮廓），右半是同一帧经 MEI 去畸变后的虚拟针孔图像（叠加跟踪器实际使用的
- * 针孔像素坐标）；下方为状态栏：左侧是轨迹小地图（世界系 XY），右侧是运行
- * 状态文字。颜色约定：绿色=跨帧跟踪成功，橙色=本帧新增。
+ * 画面布局：上方左半是原始鱼眼图（叠加原始像素坐标的特征点与有效视场
+ * 轮廓），右半是同一帧经去畸变后的目标画幅图像（叠加跟踪器实际使用的
+ * 目标像素坐标）；下方为状态栏：左侧是轨迹小地图（世界系 XY，黄=估计、
+ * 蓝=真值），右侧是运行状态文字。颜色约定：绿色=跨帧跟踪成功，橙色=本帧新增。
  *
  * 两侧必须使用各自的像素坐标：跟踪器输出的 uv 是虚拟针孔坐标，直接画在
  * 鱼眼原图上会系统性偏移，看起来像跟踪错乱。
@@ -21,6 +21,8 @@
 #include "domain/ports.hpp"
 #include "domain/types.hpp"
 #include "logger.hpp"
+#include "viz/cloud_view.hpp"
+#include "viz/dense_depth_view.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -33,6 +35,7 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
 #include <string>
+#include <string_view>
 // std::this_thread::sleep_for 用于按时间戳节流；不可依赖 OpenCV 头间接引入。
 #include <thread>
 #include <utility>
@@ -48,7 +51,8 @@ namespace myslam::viz
     {
     public:
         explicit DatasetVisualizer(const dataset::VisualizationConfig &config)
-            : config_(config)
+            : config_(config),
+              cloudView_(makeViewConfig(config))
         {
             active_ = config_.showWindow || !config_.videoPath.empty();
             if (!active_)
@@ -61,6 +65,12 @@ namespace myslam::viz
                 {
                     cv::namedWindow(kWindowName, cv::WINDOW_NORMAL);
                     cv::resizeWindow(kWindowName, 720, 720);
+                    if (config_.show3d)
+                    {
+                        // userdata 带回本对象：cv::setMouseCallback 只收裸函数指针，
+                        // 捕获式 lambda 转不过去。
+                        cv::setMouseCallback(kWindowName, &DatasetVisualizer::onMouseThunk, this);
+                    }
                 }
                 catch (const cv::Exception &error)
                 {
@@ -112,12 +122,23 @@ namespace myslam::viz
          * @param trail 世界系 XY 轨迹点（关键帧位姿）
          * @param statusLines 状态栏文字（英文，OpenCV 不支持中文渲染）
          * @param cameraTime 该帧的相机时间戳（秒），用于按真实节奏节流
-         * @param undistorted 可选：同一帧的去畸变图像（目标针孔画幅）
+         * @param undistorted 可选：同一帧的去畸变图像（目标画幅）
          * @param sourceMask 可选：原图有效视场掩码（CV_8UC1），描出真正参与约束的像素范围
+         * @param groundTruth 可选：真值轨迹 XY，**必须已对齐到估计坐标系**。
+         *        调用方负责 Umeyama 对齐：真值在世界系（动捕系），估计轨迹在
+         *        初始化时刻的 IMU 系，两者差一个刚体变换。不对齐就叠上去，
+         *        两条线会隔几十米，画布缩放也会被拉坏。
+         * @param undistortedCaption 可选：右半图的标题。留空则用 "undistorted"。
+         *        标题必须由调用方从相机模型的名字拼出来，不能写死模型名。
+         * @param scene3d 可选：三维点云内容。非空且 @c config_.show3d 为真时，
+         *        在画布右侧拼一块可交互 3D 面板；为空时布局与以前完全一致。
+         *        点云坐标是世界系（与 traj 同一坐标系）。
          */
         void update(const cv::Mat &gray, const domain::Frame &frame, const std::vector<domain::Vec2> &trail,
                     const std::vector<std::string> &statusLines, double cameraTime,
-                    const cv::Mat *undistorted = nullptr, const cv::Mat *sourceMask = nullptr)
+                    const cv::Mat *undistorted = nullptr, const cv::Mat *sourceMask = nullptr,
+                    const std::vector<domain::Vec2> *groundTruth = nullptr, std::string_view undistortedCaption = {},
+                    const CloudView::Scene *scene3d = nullptr, const cv::Mat *denseDepth = nullptr)
         {
             if (!active_ || quit_)
             {
@@ -128,7 +149,8 @@ namespace myslam::viz
                 return;
             }
 
-            cv::Mat canvas = buildCanvas(gray, frame, trail, statusLines, undistorted, sourceMask);
+            cv::Mat canvas = buildCanvas(gray, frame, trail, statusLines, undistorted, sourceMask, groundTruth,
+                                         undistortedCaption, scene3d, denseDepth);
             if (canvas.empty())
             {
                 return;
@@ -140,6 +162,17 @@ namespace myslam::viz
                 {
                     writerTried_ = true;
                     openWriter(cv::Size(canvas.cols, canvas.rows));
+                }
+                // 画幅变化时必须重开：OpenCV 的 VideoWriter 不接受尺寸改变，
+                // 会抛 -215 断言失败而不是丢弃该帧。
+                if (writerSize_ != canvas.size())
+                {
+                    if (writer_.isOpened())
+                    {
+                        writer_.release();
+                    }
+                    writerSize_ = canvas.size();
+                    openWriter(canvas.size());
                 }
                 if (writer_.isOpened())
                 {
@@ -164,6 +197,11 @@ namespace myslam::viz
                 if (key == 27 || key == 'q' || key == 'Q')
                 {
                     quit_ = true;
+                }
+                else if (config_.show3d && key >= 0)
+                {
+                    // 3D 视图的视图控制键；不消费的键继续往下走（目前无其它用途）
+                    (void)cloudView_.onKey(key);
                 }
 
                 // 按相机时间戳节流：playbackRate <= 0 表示不限速（离线全速）。
@@ -194,6 +232,30 @@ namespace myslam::viz
 
     private:
         inline static constexpr const char *kWindowName = "myslam VIO replay";
+
+        /// 由可视化配置构造 3D 面板的尺寸参数
+        static CloudView::ViewConfig makeViewConfig(const dataset::VisualizationConfig &config)
+        {
+            CloudView::ViewConfig view;
+            view.width = std::max(120, config.view3dWidth);
+            return view;
+        }
+
+        /**
+         * @brief OpenCV 鼠标回调的静态转发
+         *
+         * @c cv::setMouseCallback 只接受函数指针，不带捕获的 lambda 转不过去。
+         * @c userdata 已经是本对象指针，不再需要额外的静态实例指针。
+         */
+        static void onMouseThunk(int event, int x, int y, int flags, void *userdata)
+        {
+            auto *self = static_cast<DatasetVisualizer *>(userdata);
+            if (self == nullptr)
+            {
+                return;
+            }
+            self->cloudView_.onMouse(event, x, y, flags);
+        }
 
         /**
          * @brief 按可用编码器依次尝试打开视频文件
@@ -250,7 +312,9 @@ namespace myslam::viz
          */
         cv::Mat buildCanvas(const cv::Mat &gray, const domain::Frame &frame, const std::vector<domain::Vec2> &trail,
                             const std::vector<std::string> &statusLines, const cv::Mat *undistorted,
-                            const cv::Mat *sourceMask)
+                            const cv::Mat *sourceMask, const std::vector<domain::Vec2> *groundTruth,
+                            std::string_view undistortedCaption, const CloudView::Scene *scene3d,
+                            const cv::Mat *denseDepth)
         {
             if (gray.empty())
             {
@@ -273,19 +337,73 @@ namespace myslam::viz
                 {
                     cv::resize(right, right, left.size(), 0.0, 0.0, cv::INTER_LINEAR);
                 }
-                // 矫正图这一侧用虚拟针孔像素（即跟踪器输出的 uv）
+                // 矫正图这一侧用目标像素（即跟踪器输出的 uv）
                 drawFeatures(right, frame, /*useSourcePixel=*/false);
-                drawCaption(right, "MEI undistorted (virtual pinhole)");
+                drawCaption(right,
+                            undistortedCaption.empty() ? std::string("undistorted") : std::string(undistortedCaption));
                 cv::hconcat(left, right, top);
                 // 中缝分隔线
                 cv::line(top, cv::Point(left.cols, 0), cv::Point(left.cols, top.rows - 1), cv::Scalar(70, 70, 70), 2);
+            }
+
+            // 右侧三维面板：高度跟随图像区，宽度由配置固定。
+            //
+            // 即使还没有点云也要画（显示提示文字），否则画布宽度会在地图点出现的
+            // 那一刻突变——视频写入器已经按旧尺寸打开，cv::VideoWriter::write 会
+            // 直接抛断言失败。布局恒定比"省一块空白"重要得多。
+            if (config_.show3d)
+            {
+                CloudView::Scene scene = scene3d != nullptr ? *scene3d : CloudView::Scene{};
+                scene.currentImage = gray;
+                CloudView::ViewConfig vcfg = cloudView_.config();
+                vcfg.width = std::max(120, config_.view3dWidth);
+                vcfg.height = std::max(120, top.rows);
+
+                // 高度不匹配时重建：ViewConfig 只在构造时生效，这里显式对齐帧尺寸。
+                if (vcfg.height != cloudView_.config().height || vcfg.width != cloudView_.config().width)
+                {
+                    cloudView_ = CloudView(vcfg);
+                }
+                cv::Mat panel3d = cloudView_.render(scene);
+                if (panel3d.rows != top.rows)
+                {
+                    cv::resize(panel3d, panel3d, cv::Size(panel3d.cols, top.rows), 0.0, 0.0, cv::INTER_NEAREST);
+                }
+                cv::Mat merged;
+                cv::hconcat(top, panel3d, merged);
+                cv::line(merged, cv::Point(top.cols, 0), cv::Point(top.cols, merged.rows - 1), cv::Scalar(70, 70, 70),
+                         2);
+                top = merged;
+            }
+
+            // 稠密深度面板：MASt3R 的离线输出，只用于显示。
+            // 放在最右侧并垂直居中，高度固定由 DenseDepthView 决定。
+            if (denseDepth != nullptr && !denseDepth->empty())
+            {
+                cv::Mat depthPanel = *denseDepth;
+                if (depthPanel.rows != top.rows)
+                {
+                    // 不拉伸到整列高度：深度图是正方形的，拉长会歪曲几何直觉。
+                    // 上下补底色再拼，保持像素纵横比。
+                    const int padTop = std::max(0, (top.rows - depthPanel.rows) / 2);
+                    cv::Mat framed = cv::Mat::zeros(top.rows, depthPanel.cols, CV_8UC3);
+                    framed.setTo(cv::Scalar(26, 24, 22));
+                    depthPanel.copyTo(
+                        framed(cv::Rect(0, padTop, depthPanel.cols, std::min(depthPanel.rows, top.rows - padTop))));
+                    depthPanel = framed;
+                }
+                cv::Mat merged;
+                cv::hconcat(top, depthPanel, merged);
+                cv::line(merged, cv::Point(top.cols, 0), cv::Point(top.cols, merged.rows - 1), cv::Scalar(70, 70, 70),
+                         2);
+                top = merged;
             }
 
             // panelHeight 为 0 时 panel 是空 Mat，后续 rectangle/vconcat 会断言失败。
             // 配置层已把下界提到 1，这里对直接构造 VisualizationConfig 的调用方兜底。
             const int panelHeight = std::max(1, config_.panelHeight);
             cv::Mat panel = cv::Mat::zeros(panelHeight, top.cols, CV_8UC3);
-            drawTrail(panel, trail);
+            drawTrail(panel, trail, groundTruth);
             drawStatus(panel, statusLines);
 
             cv::Mat canvas;
@@ -356,8 +474,15 @@ namespace myslam::viz
 
         /**
          * @brief 在面板左侧画轨迹小地图（世界系 XY，含比例尺；起点绿、当前红）
+         *
+         * 估计轨迹黄色、真值蓝色。两者**共用同一缩放范围**——各自算范围会让
+         * 两条线错位，看上去像两个独立的小地图。因此范围必须同时包含两组点。
+         *
+         * 绘制顺序是先真值后估计：估计轨迹保持在最上层（它是主角），真值在
+         * 偏离处露出蓝色。完全重合时看到黄色，意味着对齐良好。
          */
-        void drawTrail(cv::Mat &panel, const std::vector<domain::Vec2> &trail) const
+        void drawTrail(cv::Mat &panel, const std::vector<domain::Vec2> &trail,
+                       const std::vector<domain::Vec2> *groundTruth) const
         {
             const int size = std::min(panel.rows, panel.cols);
             const cv::Rect roi(0, 0, size, size);
@@ -371,13 +496,22 @@ namespace myslam::viz
             }
 
             double minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0;
-            for (const auto &p : trail)
+            const auto expand = [&](const std::vector<domain::Vec2> &points)
             {
-                minX = std::min(minX, p.x());
-                maxX = std::max(maxX, p.x());
-                minY = std::min(minY, p.y());
-                maxY = std::max(maxY, p.y());
+                for (const auto &p : points)
+                {
+                    minX = std::min(minX, p.x());
+                    maxX = std::max(maxX, p.x());
+                    minY = std::min(minY, p.y());
+                    maxY = std::max(maxY, p.y());
+                }
+            };
+            expand(trail);
+            if (groundTruth != nullptr)
+            {
+                expand(*groundTruth);
             }
+
             const double spanX = std::max(maxX - minX, 1.0);
             const double spanY = std::max(maxY - minY, 1.0);
             const double span = std::max(spanX, spanY) * 1.1;
@@ -393,9 +527,23 @@ namespace myslam::viz
                                  size - margin - static_cast<int>(v * (size - 2 * margin)));
             };
 
+            // 真值：蓝色，先画，让估计轨迹压在上面
+            if (groundTruth != nullptr && groundTruth->size() >= 2)
+            {
+                for (std::size_t i = 1; i < groundTruth->size(); ++i)
+                {
+                    cv::line(panel, project((*groundTruth)[i - 1]), project((*groundTruth)[i]), cv::Scalar(255, 100, 0),
+                             1, cv::LINE_AA);
+                }
+            }
+
             for (std::size_t i = 1; i < trail.size(); ++i)
             {
                 cv::line(panel, project(trail[i - 1]), project(trail[i]), cv::Scalar(0, 255, 255), 1, cv::LINE_AA);
+            }
+            if (groundTruth != nullptr && !groundTruth->empty())
+            {
+                cv::circle(panel, project(groundTruth->back()), 2, cv::Scalar(255, 100, 0), cv::FILLED, cv::LINE_AA);
             }
             cv::circle(panel, project(trail.front()), 3, cv::Scalar(0, 255, 0), cv::FILLED, cv::LINE_AA);
             cv::circle(panel, project(trail.back()), 3, cv::Scalar(0, 0, 255), cv::FILLED, cv::LINE_AA);
@@ -423,15 +571,18 @@ namespace myslam::viz
                     break;
                 }
             }
-            cv::putText(panel, "green: tracked   orange: new", cv::Point(size + 10, panel.rows - 10),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(140, 140, 140), 1, cv::LINE_AA);
+            cv::putText(panel, "green: tracked  orange: new  yellow: est  blue: GT",
+                        cv::Point(size + 10, panel.rows - 10), cv::FONT_HERSHEY_SIMPLEX, 0.36,
+                        cv::Scalar(140, 140, 140), 1, cv::LINE_AA);
         }
 
         dataset::VisualizationConfig config_;
+        CloudView cloudView_;
         bool active_{false};
         bool quit_{false};
         std::size_t skipCounter_{0};
         bool writerTried_{false};
+        cv::Size writerSize_{};
         bool windowSized_{false};
         bool timingStarted_{false};
         double baseCameraTime_{0.0};

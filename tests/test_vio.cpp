@@ -6,14 +6,17 @@
  * 才能表达，说明契约又漏回了实现细节。
  */
 
+#include "adapters/gtsam/inverse_depth_factor.hpp"
 #include "adapters/register_builtin.hpp"
 #include "adapters/simple/imu_only_estimator.hpp"
 #include "app/trajectory_eval.hpp"
 #include "common/config_summary.hpp"
 #include "domain/camera_model.hpp"
 #include "domain/config.hpp"
+#include "domain/geometry.hpp"
 #include "domain/health_monitor.hpp"
 #include "domain/initializer.hpp"
+#include "domain/outlier_revival.hpp"
 #include "domain/place_recognition.hpp"
 #include "domain/ports.hpp"
 #include "domain/pose_graph.hpp"
@@ -706,6 +709,16 @@ int main()
         const auto gap = gapped.advanceTo(1.000);
         expectTrue(gap.gapDetected, "a 1 s hole is reported as a gap");
         expectTrue(gap.gapSeconds > 0.9, "gap duration is reported");
+
+        // 负时间戳段同样要检测断档：时间戳是相对秒，负值合法（mav0 以相机首帧
+        // 为原点时 IMU 常为负）。拿 `>= 0` 当「已有上一样本」的判据会让整段
+        // 负时间轴上的缺失被静默跨过。
+        myslam::domain::TimeSynchronizer negative(imu);
+        negative.push({-0.200, myslam::domain::Vec3::Zero(), myslam::domain::Vec3::Zero()});
+        negative.push({-0.100, myslam::domain::Vec3::Zero(), myslam::domain::Vec3::Zero()});
+        const auto negativeGap = negative.advanceTo(-0.100);
+        expectTrue(negativeGap.gapDetected, "a 100 ms hole on a negative time axis is still a gap");
+        expectTrue(std::abs(negativeGap.gapSeconds - 0.100) < 1e-12, "negative-axis gap duration is reported");
     }
 
     // ------------------------------------------------------------------
@@ -864,6 +877,52 @@ int main()
                    "a non-positive dt does not advance the timestamp");
         expectTrue((noProgress.pose.position - advanced.pose.position).norm() < 1e-12,
                    "a non-positive dt does not invent motion");
+
+        // 跨相机时刻切分：同一条样本被消费两次，残余段的起点是上一帧的截断点。
+        // 若终点仍用 sample.timestamp + dt，第二段会与第一段落在同一时刻，
+        // 时间轴不再前进（或倒退），下游 ATE 的时间关联会静默错配。
+        myslam::domain::StatePropagator cut(imu);
+        cut.reset(myslam::domain::KinematicState{});
+        const auto firstCut = cut.propagate(myslam::domain::ImuSlice{sample, 0.002, 0.100});
+        const auto secondCut = cut.propagate(myslam::domain::ImuSlice{sample, 0.002, 0.102});
+        expectTrue(std::abs(firstCut.timestamp - 0.102) < 1e-12, "first split slice ends at the cut point");
+        expectTrue(secondCut.timestamp > firstCut.timestamp,
+                   "the residual slice's timestamp strictly advances, never regresses");
+        expectTrue(std::abs(secondCut.timestamp - 0.104) < 1e-12,
+                   "the residual slice timestamps at from + dt, not sample.timestamp + dt");
+    }
+
+    // ------------------------------------------------------------------
+    // 世界系射线方向：相机中心不动时，同一 3D 点在两帧的世界射线必须重合。
+    //
+    // 这条钉住的是 R 与 Rᵀ 的约定：写成共轭（世界→相机）时，纯旋转下
+    // 两射线会相差 2×旋转角，基线角不再是 0，退化对被当成有效基线。
+    // ------------------------------------------------------------------
+    {
+        namespace dom = myslam::domain;
+        dom::Pose tWc1;
+        dom::Pose tWc2;
+        tWc2.orientation = Eigen::Quaterniond(Eigen::AngleAxisd(std::numbers::pi / 2.0, Eigen::Vector3d::UnitY()));
+        const dom::Vec3 pointWorld(0.0, 0.0, 5.0);
+
+        const dom::Vec3 ray1 = dom::worldRayDirection(tWc1, tWc1.transformTo(pointWorld));
+        const dom::Vec3 ray2 = dom::worldRayDirection(tWc2, tWc2.transformTo(pointWorld));
+        expectTrue(std::abs(dom::angleBetweenDeg(ray1, ray2)) < 1e-9,
+                   "pure rotation yields zero baseline angle for the same point (R, not R^T)");
+
+        // 有平移时基线角必须非零，否则门控会把有效视差也当成退化。
+        dom::Pose tWc3 = tWc1;
+        tWc3.position = dom::Vec3(0.5, 0.0, 0.0);
+        const dom::Vec3 ray3 = dom::worldRayDirection(tWc3, tWc3.transformTo(pointWorld));
+        expectTrue(dom::angleBetweenDeg(ray1, ray3) > 0.5, "a real translation produces a non-zero baseline angle");
+
+        // 视差门控符号：保留的是「夹角 ≥ 阈值」，倒过来会把真实视差全丢掉。
+        const double minRad = 0.5 * std::numbers::pi / 180.0;
+        expectTrue(!dom::hasSufficientParallax(ray1, ray1, minRad),
+                   "zero parallax (pure rotation) is not enough to triangulate");
+        const dom::Vec3 tilted(std::sin(1.0 * std::numbers::pi / 180.0), 0.0, std::cos(1.0 * std::numbers::pi / 180.0));
+        expectTrue(dom::hasSufficientParallax(ray1, tilted, minRad),
+                   "1 degree of parallax exceeds the 0.5 degree gate and is kept");
     }
 
     // ------------------------------------------------------------------
@@ -892,6 +951,27 @@ int main()
 
         initializer.resetSamples();
         expectTrue(initializer.alignedTiltSigma() == 0.0, "resetSamples clears the cached tilt sigma");
+    }
+
+    // ------------------------------------------------------------------
+    // 静止判据不能只看方差：恒定横向比力（匀速转弯）方差为零，
+    // 但模长偏离 1 g。当成重力会把偏差固化成初始倾角。
+    // ------------------------------------------------------------------
+    {
+        myslam::domain::InitializationConfig init;
+        init.minSamples = 8;
+        myslam::domain::ImuConfig imu;
+        imu.rateHz = 200.0;
+        myslam::domain::Initializer initializer(init, imu);
+        for (int i = 0; i < 40; ++i)
+        {
+            initializer.feedImu(
+                {0.005 * static_cast<double>(i), myslam::domain::Vec3(3.0, 0.0, 9.81), myslam::domain::Vec3::Zero()});
+        }
+        myslam::domain::Pose pose;
+        myslam::domain::Bias bias;
+        expectTrue(!initializer.tryGravityAlignment(pose, bias),
+                   "a constant lateral specific force is rejected instead of being aligned as gravity");
     }
 
     // ------------------------------------------------------------------
@@ -1481,6 +1561,132 @@ int main()
     }
 
     // ------------------------------------------------------------------
+    // 外点标记可撤销：被误杀的路标必须能重新参与优化
+    //
+    // 旧行为里「标记为外点」是终态：路标不再建因子，坐标停止更新，只能
+    // 等它随窗口滑出被删除。若当初的标记是错的（弱视差下深度未收敛、
+    // 瞬时遮挡、协方差偏小误杀），这个错误永远没有自愈路径。
+    //
+    // 规则本身是纯逻辑，所以在这里直接喂残差序列验证，而不是靠真实数据
+    // 里的偶发误杀——那种覆盖既不可复现也不可归因。
+    // ------------------------------------------------------------------
+    {
+        constexpr double kSoftLimit = 8.0;   // 标记软门限
+        constexpr double kReviveLimit = 4.0; // 滞回后的撤销门限
+
+        // 连续自洽达到阈值才撤销：证据不足时必须保持标记。
+        myslam::domain::OutlierRevival revival(3);
+        expectTrue(!revival.observe(7, 1.0, kReviveLimit, kSoftLimit),
+                   "one good frame does not revoke the outlier mark");
+        expectTrue(!revival.observe(7, 2.0, kReviveLimit, kSoftLimit), "two good frames are still not enough");
+        expectTrue(revival.observe(7, 3.0, kReviveLimit, kSoftLimit),
+                   "the third consecutive good frame revokes the mark");
+        expectTrue(revival.streak(7) == 0, "the counter resets after revoking");
+
+        // 中间夹一帧超限：累计断掉，必须重新数。
+        myslam::domain::OutlierRevival interrupted(3);
+        expectTrue(!interrupted.observe(9, 1.0, kReviveLimit, kSoftLimit), "first good frame counted");
+        expectTrue(!interrupted.observe(9, 99.0, kReviveLimit, kSoftLimit), "an over-limit residual breaks the streak");
+        expectTrue(interrupted.streak(9) == 0, "the streak is cleared by contradictory evidence");
+        expectTrue(!interrupted.observe(9, 1.0, kReviveLimit, kSoftLimit), "counting restarts from one");
+        expectTrue(!interrupted.observe(9, 1.0, kReviveLimit, kSoftLimit), "and still needs the full run");
+
+        // 投影失败（非有限残差）既不加分也不清零：几何暂时不可投影不是反向证据。
+        myslam::domain::OutlierRevival unprojectable(2);
+        expectTrue(!unprojectable.observe(11, 1.0, kReviveLimit, kSoftLimit), "one good frame counted");
+        expectTrue(!unprojectable.observe(11, std::numeric_limits<double>::infinity(), kReviveLimit, kSoftLimit),
+                   "an unprojectable frame neither counts nor clears");
+        expectTrue(!unprojectable.observe(11, std::numeric_limits<double>::quiet_NaN(), kReviveLimit, kSoftLimit),
+                   "a NaN residual is ignored as well");
+        expectTrue(unprojectable.streak(11) == 1, "the accumulated evidence survives an unprojectable frame");
+        expectTrue(unprojectable.observe(11, 1.0, kReviveLimit, kSoftLimit), "the second good frame revokes the mark");
+
+        // 关闭撤销：退回「标记即永久」的旧行为。
+        myslam::domain::OutlierRevival disabled(0);
+        for (int i = 0; i < 20; ++i)
+        {
+            expectTrue(!disabled.observe(13, 0.5, kReviveLimit, kSoftLimit), "a disabled revival never revokes");
+        }
+        expectTrue(disabled.trackedCount() == 0, "a disabled revival does not accumulate state");
+
+        // forget 掉一个已边缘化的路标，它的证据不应残留。
+        myslam::domain::OutlierRevival forgetting(5);
+        expectTrue(!forgetting.observe(17, 1.0, kReviveLimit, kSoftLimit), "the doomed landmark starts accumulating");
+        forgetting.forget(17);
+        expectTrue(forgetting.streak(17) == 0, "forgetting a landmark discards its evidence");
+    }
+
+    // ------------------------------------------------------------------
+    // 滞回死区：残差停在两个门限之间时不得翻转状态
+    //
+    // 若撤销与标记共用同一个门限（都取 maxReprojectionError），残差在
+    // 门限上下抖动的路标会「标记 → 撤销 → 再标记」形成极限环，而每次
+    // 翻转都让它在建因子与不建因子之间切一次。死区就是用来打断这个环的。
+    // ------------------------------------------------------------------
+    {
+        constexpr double kMarkLimit = 8.0;
+        constexpr double kReviveLimit = 0.5 * kMarkLimit; // 默认比例
+
+        myslam::domain::OutlierRevival hysteresis(2);
+
+        // 残差停在死区中间（6 px）：既不累积撤销证据，也不清零。
+        expectTrue(!hysteresis.observe(21, 1.0, kReviveLimit, kMarkLimit), "one clearly good frame counted");
+        expectTrue(!hysteresis.observe(21, 6.0, kReviveLimit, kMarkLimit),
+                   "a residual in the dead band does not count");
+        expectTrue(hysteresis.streak(21) == 1, "the dead band preserves the accumulated evidence");
+        expectTrue(!hysteresis.observe(21, 6.0, kReviveLimit, kMarkLimit), "still in the dead band");
+        expectTrue(hysteresis.streak(21) == 1, "repeated dead-band frames never revoke");
+        expectTrue(hysteresis.observe(21, 2.0, kReviveLimit, kMarkLimit), "dropping below the revive limit revokes");
+
+        // 超过标记门限则清零：这是反向证据，不是死区。
+        myslam::domain::OutlierRevival clears(3);
+        expectTrue(!clears.observe(23, 1.0, kReviveLimit, kMarkLimit), "evidence starts accumulating");
+        expectTrue(!clears.observe(23, kMarkLimit, kReviveLimit, kMarkLimit),
+                   "a residual at the mark limit is contradictory, not neutral");
+        expectTrue(clears.streak(23) == 0, "reaching the mark limit clears the evidence");
+
+        // 端到端：一个残差恒在死区的路标永远不会被撤销。
+        // 仿真里的系统性偏差点（残差恒为 15-19 px）走的是硬门限路径，
+        // 高于标记门限，同样不会触发撤销——这正是「撤销不能治愈坐标本身
+        // 错了的路标」在数值上的体现。
+        myslam::domain::OutlierRevival stuck(2);
+        for (int i = 0; i < 100; ++i)
+        {
+            expectTrue(!stuck.observe(29, 18.6, kReviveLimit, kMarkLimit), "a frozen systematic bias never revokes");
+        }
+        expectTrue(stuck.trackedCount() == 0, "a never-recovering landmark accumulates no revival state");
+    }
+
+    // ------------------------------------------------------------------
+    // 撤销是纯增量：在不误杀的场景下不得改变既有结果
+    //
+    // 撤销只在「路标曾被标记、且残差随后回落」时动作。若数据里根本没有
+    // 这种路标（仿真的外点都是系统性偏差，残差恒定不回落），开启撤销
+    // 就必须与关闭时逐位相同——否则说明它偷偷改变了正常帧的判定。
+    // ------------------------------------------------------------------
+    {
+        myslam::domain::SystemConfig revivalSystem;
+        revivalSystem.totalDuration = 3.0;
+
+        myslam::domain::PipelineConfig off = config;
+        off.vision.outlierRevivalStreakThreshold = 0;
+        myslam::vio::VioBenchmark offRun(off, revivalSystem);
+        const myslam::domain::RunReport offReport = offRun.run();
+
+        myslam::domain::PipelineConfig on = config;
+        on.vision.outlierRevivalStreakThreshold = 6;
+        myslam::vio::VioBenchmark onRun(on, revivalSystem);
+        const myslam::domain::RunReport onReport = onRun.run();
+
+        expectTrue(offReport.initialized && onReport.initialized, "both revival settings initialize");
+        expectTrue(offReport.keyframeCount == onReport.keyframeCount,
+                   "enabling revival does not change the keyframe count");
+        expectTrue(std::abs(offReport.rmse - onReport.rmse) < 1e-12,
+                   "enabling revival does not change the trajectory (bit-identical rmse)");
+        expectTrue(offReport.resets == onReport.resets, "enabling revival does not change recovery behaviour");
+    }
+
+    // ------------------------------------------------------------------
     // 地图身份：reset 是「新一代坐标系」，不是「历史终结」
     //
     // 旧实现里两者是同一件事：reset 把 mapId 一起丢了，于是「重定位到
@@ -1528,7 +1734,10 @@ int main()
                    "the first node of a map is a gauge anchor (no covariance)");
 
         const auto beforeRevision = pipeline.mapInfo().revision;
-        for (int i = 1; i <= 30; ++i)
+        // IMU 必须连续喂到帧时刻：估计器会用 pim_->deltaTij() 与
+        // 「本帧时刻 - 上一关键帧时刻」对账，只喂到 2.15 s 却处理 2.5 s 的帧
+        // 会被判为「积分区间不覆盖」而拒绝——那正是采集空洞的保护。
+        for (int i = 1; i <= 100; ++i)
         {
             imu.timestamp = 2.0 + 0.005 * static_cast<double>(i);
             pipeline.feedImu(myslam::domain::ImuSlice{imu, 0.005});
@@ -1562,6 +1771,28 @@ int main()
         expectTrue(pipeline.stepInitialization(2, makeFrame(5.0, 0.0), 5.0).tracking, "the second map initializes");
         expectTrue(graph->mapCount() == 2, "two coordinate generations coexist after a reset");
         expectTrue(graph->nodes_.back().map == 1, "new nodes are tagged with the new map id");
+    }
+
+    // ------------------------------------------------------------------
+    // 段重建的世代号：坐标系作废时必须由上一段 +1，而不是让新流水线
+    // 从自己的 0 再递增。后者每次重建都得到 1，两套无关地图会撞号，
+    // 位姿图的 (map,id) 键与跨地图过滤同时失效。
+    // ------------------------------------------------------------------
+    {
+        expectTrue(myslam::vio::generationAfterRebuild(0, false) == 1, "a fresh rebuild starts at generation 1");
+        expectTrue(myslam::vio::generationAfterRebuild(1, false) == 2,
+                   "a second rebuild advances to generation 2 (not back to 1)");
+        expectTrue(myslam::vio::generationAfterRebuild(2, false) == 3, "generation keeps increasing");
+        expectTrue(myslam::vio::generationAfterRebuild(7, true) == 7, "a continuous rebuild keeps the same generation");
+
+        // 实装验证：两次无终态重建落到 1 与 2，而不是同一个 1。
+        myslam::vio::VioPipeline first(config, {});
+        myslam::vio::VioPipeline second(config, {});
+        second.inheritMapGeneration(myslam::vio::generationAfterRebuild(first.mapInfo().activeMap, false), false);
+        myslam::vio::VioPipeline third(config, {});
+        third.inheritMapGeneration(myslam::vio::generationAfterRebuild(second.mapInfo().activeMap, false), false);
+        expectTrue(second.mapInfo().activeMap == 1 && third.mapInfo().activeMap == 2,
+                   "two consecutive no-continuation rebuilds get distinct generations (1 then 2)");
     }
 
     // ------------------------------------------------------------------
@@ -2010,6 +2241,305 @@ int main()
                    "the map group is still reported without a runtime config");
         expectTrue(withoutRuntime.find("[运行时]") == std::string::npos,
                    "the runtime line is omitted when no runtime config exists");
+    }
+
+    // ------------------------------------------------------------------
+    // 相机模型的像素↔角度换算
+    //
+    // 统一（MEI）模型的近轴映射是 m(θ)=sinθ/(ξ+cosθ)，dm/dθ|₀ = 1/(1+ξ)。
+    // 返回 0.5(fx+fy)（即当成针孔）会让所有「像素阈值 → 角度阈值」的
+    // 调用方在真实鱼眼上偏大 1+ξ 倍——subt 配置的 ξ=1.58 就是 2.58 倍。
+    // ------------------------------------------------------------------
+    {
+        auto intrinsics = meiIntrinsicsFromDefaults();
+        intrinsics.fx = 460.0;
+        intrinsics.fy = 460.0;
+        intrinsics.xi = 0.6;
+        intrinsics.k1 = 0.0;
+        intrinsics.k2 = 0.0;
+        intrinsics.p1 = 0.0;
+        intrinsics.p2 = 0.0;
+        const auto model = myslam::domain::makeCameraModel(intrinsics);
+        expectTrue(std::abs(model->focalLengthPx() - 460.0 / 1.6) < 1e-9,
+                   "MEI focal length (px per radian) is f/(1+xi), not f");
+
+        // 与数值微分对账：把 1e-6 rad 的离轴点投出去，量像素/弧度。
+        constexpr double h = 1e-6;
+        const myslam::domain::Vec3 onAxis(0.0, 0.0, 1.0);
+        const myslam::domain::Vec3 offAxis(std::sin(h), 0.0, std::cos(h));
+        const auto uvOn = model->project(onAxis);
+        const auto uvOff = model->project(offAxis);
+        expectTrue(uvOn.has_value() && uvOff.has_value(), "the MEI probe points project");
+        if (uvOn && uvOff)
+        {
+            const double measured = (*uvOff - *uvOn).norm() / h;
+            expectTrue(std::abs(measured - model->focalLengthPx()) < 1e-2,
+                       "reported focal length matches the measured px/rad near the optical axis");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 相机模型的定义域：不可反演的输入必须返回 null，而不是一条假射线
+    // ------------------------------------------------------------------
+    {
+        auto farIntrinsics = meiIntrinsicsFromDefaults();
+        farIntrinsics.fx = 758.0;
+        farIntrinsics.fy = 677.0;
+        farIntrinsics.xi = 1.58;
+        farIntrinsics.k1 = -0.06;
+        farIntrinsics.k2 = 0.18;
+        const auto model = myslam::domain::makeCameraModel(farIntrinsics);
+        // r 很大时 1+(1-xi^2)r^2 < 0：旧实现把根号钳成 0，返回 z<0 的假射线。
+        const auto outside = model->unproject(myslam::domain::Vec2(20000.0, 240.0));
+        expectTrue(!outside.has_value(), "an MEI pixel outside the model domain is rejected, not clamped");
+
+        auto equidistant = meiIntrinsicsFromDefaults();
+        equidistant.model = myslam::camera::CameraModel::EQUIDISTANT;
+        equidistant.fx = 300.0;
+        equidistant.fy = 300.0;
+        const auto fisheye = myslam::domain::makeCameraModel(equidistant);
+        // 光轴正后方：atan2(0, -1)=pi，方向本身不可定义，旧实现投到主点。
+        expectTrue(!fisheye->project(myslam::domain::Vec3(0.0, 0.0, -1.0)).has_value(),
+                   "the equidistant model rejects a point on the anti-optical axis");
+    }
+
+    // ------------------------------------------------------------------
+    // 位姿逆：非单位四元数时 conjugate 不等于逆
+    //
+    // 文件头承诺「优化器之外不反复归一化」，而逐帧右乘会让模长漂移。
+    // 若 inverse()/unrotate()/rotation() 直接用 conjugate，误差是二阶的、
+    // 静默的。这里把「本类型表示刚体旋转」变成机制。
+    // ------------------------------------------------------------------
+    {
+        myslam::domain::Pose pose;
+        pose.orientation = Eigen::Quaterniond(0.4, 0.2, 0.1, 0.3); // 模长 = 0.5477
+        pose.position = myslam::domain::Vec3(1.5, -2.0, 0.25);
+        const myslam::domain::Vec3 point(0.3, -1.2, 2.4);
+        const myslam::domain::Vec3 back = pose.inverse() * (pose * point);
+        expectTrue((back - point).norm() < 1e-12, "round-tripping through a non-unit quaternion pose is exact");
+        const myslam::domain::Mat3 rotation = pose.rotation();
+        expectTrue((rotation * rotation.transpose() - myslam::domain::Mat3::Identity()).norm() < 1e-12,
+                   "rotation() returns an orthonormal matrix even for a non-unit quaternion");
+    }
+
+    // ------------------------------------------------------------------
+    // 传播器：重复切片不得二次积分
+    // ------------------------------------------------------------------
+    {
+        myslam::domain::ImuConfig imuConfig;
+        imuConfig.rateHz = 200.0;
+        myslam::domain::StatePropagator propagator(imuConfig);
+        myslam::domain::KinematicState baseline;
+        baseline.timestamp = 0.0;
+        propagator.reset(baseline);
+
+        myslam::domain::ImuSample sample;
+        sample.timestamp = 0.0;
+        sample.accel = myslam::domain::Vec3(0.0, 0.0, imuConfig.gravityMagnitude);
+        const myslam::domain::ImuSlice slice{sample, 0.01, 0.0};
+        const auto advanced = propagator.propagate(slice);
+        const auto replayed = propagator.propagate(slice);
+        expectTrue(std::abs(advanced.timestamp - 0.01) < 1e-12, "a slice advances the state to its end");
+        expectTrue(std::abs(replayed.timestamp - advanced.timestamp) < 1e-12,
+                   "re-delivering the same slice does not advance time again");
+        expectTrue((replayed.pose.position - advanced.pose.position).norm() < 1e-15,
+                   "re-delivering the same slice does not re-integrate position");
+    }
+
+    // ------------------------------------------------------------------
+    // 初始化：非静止路径的倾角不确定度必须来自比力模长偏差
+    //
+    // 旧实现无条件用样本标准差：匀速直线加速时方差同样很小，于是
+    // 「重力方向其实错了几度」被固化成 σ≈1e-4 rad（0.006°）的先验。
+    // ------------------------------------------------------------------
+    {
+        myslam::domain::InitializationConfig initConfig;
+        initConfig.minSamples = 10;
+        myslam::domain::ImuConfig imuConfig;
+        imuConfig.rateHz = 200.0;
+        myslam::domain::Initializer initializer(initConfig, imuConfig);
+        myslam::domain::ImuSample sample;
+        // 恒定 1 m/s² 的横向加速度叠加在重力上：方差为 0，但比力模长偏大。
+        sample.accel = myslam::domain::Vec3(1.0, 0.0, imuConfig.gravityMagnitude);
+        sample.gyro = myslam::domain::Vec3::Zero();
+        for (int i = 0; i < 20; ++i)
+        {
+            sample.timestamp = 0.005 * static_cast<double>(i);
+            initializer.feedImu(sample);
+        }
+        myslam::domain::Pose alignedPose;
+        myslam::domain::Bias alignedBias;
+        const bool aligned = initializer.tryGravityAlignment(alignedPose, alignedBias, /*enforceStationary=*/false);
+        expectTrue(aligned, "the non-stationary path still aligns");
+        // 1 m/s² 的横向加速度对应 atan2(0.051, 9.81) ≈ 5.2e-3 rad；
+        // 旧实现用样本方差（此处为 0）给的是 clamp 下限 1e-4，差一个量级以上。
+        expectTrue(initializer.alignedTiltSigma() > 1e-3,
+                   "the non-stationary tilt sigma reflects the specific-force magnitude, not sample variance");
+    }
+
+    // ------------------------------------------------------------------
+    // 内参校验：负的 xi 会让 MEI 公式把相机前方的点整体推到半空间外
+    // ------------------------------------------------------------------
+    {
+        auto intrinsics = meiIntrinsicsFromDefaults();
+        intrinsics.xi = -0.2;
+        expectTrue(!intrinsics.isValid(), "a negative xi is rejected");
+        intrinsics.xi = 1.58;
+        expectTrue(intrinsics.isValid(), "xi > 1 (real fisheye calibration) is accepted");
+    }
+
+    // ------------------------------------------------------------------
+    // 鲁棒核阈值必须按残差维数取
+    //
+    // gtsam 的 Huber 权重作用在 whiten(r).norm() 上；像素因子是 2 维，
+    // 1.345 只覆盖 59.5%，2 维 95% 是 sqrt(chi2_2(0.95)) = 2.448。
+    // ------------------------------------------------------------------
+    {
+        const myslam::domain::VisionConfig vision{};
+        expectTrue(vision.huberLossDelta > 2.0 && vision.huberLossDelta < 3.0,
+                   "the default Huber delta is the 2-DoF 95% value, not the 1-DoF one");
+        const double twoDof95 = std::sqrt(-2.0 * std::log(1.0 - 0.95));
+        expectTrue(std::abs(vision.huberLossDelta - twoDof95) < 1e-2,
+                   "the default Huber delta equals sqrt(chi2_2(0.95))");
+    }
+
+    // ------------------------------------------------------------------
+    // 纯 IMU 基线的快照：每个关键帧都必须是独立条目
+    //
+    // 旧实现恒返回 {firstKeyframeId, state_.timestamp, state_.pose}，
+    // id 与时间/位姿不匹配，同一个 id 被反复报告。
+    // ------------------------------------------------------------------
+    {
+        myslam::domain::PipelineConfig imuOnlyConfig = config;
+        imuOnlyConfig.estimator.name = "imu_only";
+        myslam::adapters::registerBuiltinEstimators();
+        myslam::vio::VioPipeline pipeline(imuOnlyConfig);
+
+        auto makeFrame = [](double timestamp, double shift)
+        {
+            myslam::domain::Frame frame;
+            frame.timestamp = timestamp;
+            for (int i = 0; i < 10; ++i)
+            {
+                myslam::domain::Observation observation;
+                observation.id = i;
+                observation.uv = myslam::domain::Vec2(100.0 + static_cast<double>(i) + shift, 100.0);
+                frame.observations.push_back(observation);
+            }
+            return frame;
+        };
+
+        myslam::domain::ImuSample sample;
+        sample.accel = myslam::domain::Vec3(0.0, 0.0, imuOnlyConfig.imu.gravityMagnitude);
+        for (int i = 0; i < 100; ++i)
+        {
+            sample.timestamp = 0.005 * static_cast<double>(i);
+            pipeline.feedImu(myslam::domain::ImuSlice{sample, 0.005});
+        }
+        expectTrue(pipeline.stepInitialization(0, makeFrame(0.5, 0.0), 0.5).tracking,
+                   "the IMU-only baseline initializes");
+        for (int k = 1; k <= 3; ++k)
+        {
+            // 间隔必须超过 minKeyframeInterval（默认 0.15s），否则不会成为关键帧
+            const double target = 0.5 + 0.2 * static_cast<double>(k);
+            while (sample.timestamp + 0.005 <= target + 1e-9)
+            {
+                sample.timestamp += 0.005;
+                pipeline.feedImu(myslam::domain::ImuSlice{sample, 0.005});
+            }
+            pipeline.processFrame(k, makeFrame(target, 30.0 * static_cast<double>(k)), target);
+        }
+        const myslam::domain::EstimateSnapshot snapshot = pipeline.snapshot();
+        expectTrue(snapshot.keyframes.size() >= 3, "the IMU-only snapshot keeps one entry per keyframe");
+        std::set<myslam::domain::KeyframeId> ids;
+        bool timestampsAdvance = true;
+        for (std::size_t i = 0; i < snapshot.keyframes.size(); ++i)
+        {
+            ids.insert(snapshot.keyframes[i].id);
+            if (i > 0 && !(snapshot.keyframes[i].timestamp > snapshot.keyframes[i - 1].timestamp))
+            {
+                timestampsAdvance = false;
+            }
+        }
+        expectTrue(ids.size() == snapshot.keyframes.size(), "the IMU-only snapshot reports distinct keyframe ids");
+        expectTrue(timestampsAdvance, "the IMU-only snapshot timestamps are monotonic");
+    }
+
+    // ------------------------------------------------------------------
+    // 逆深度因子：rho 在**有基线**时可观测；后方点残差必须有界
+    //
+    // 同一位姿下 rho 不影响像素（这是逆深度参数化的性质：投影像素 = f·(u,v)），
+    // 因此必须给当前帧一个基线与锚点错开，rho 才可观测。
+    // 旧实现用 max(z,1e-6)：z<0 时残差被推到 fx·x·1e6（≈1e9 px），
+    // 进 iSAM2 的 Cholesky 分解会毁掉条件数。
+    // ------------------------------------------------------------------
+    {
+        auto K = std::make_shared<gtsam::Cal3_S2>(460.0, 460.0, 0.0, 320.0, 240.0);
+        const gtsam::Pose3 bodyPSensor{};
+        const gtsam::Pose3 anchor{};                                                       // 锚点在原点
+        const gtsam::Pose3 current(gtsam::Rot3::Identity(), gtsam::Point3(0.5, 0.0, 0.0)); // 基线 0.5 m
+        const auto noise = gtsam::noiseModel::Isotropic::Sigma(2, 1.0);
+        myslam::adapters::InverseDepthProjectionFactor factor(gtsam::Symbol('x', 0).key(), gtsam::Symbol('l', 0).key(),
+                                                              gtsam::Point2(320.0, 240.0), noise, bodyPSensor, anchor,
+                                                              K);
+
+        Eigen::MatrixXd hValid;
+        const gtsam::Vector3 valid(0.1, 0.05, 0.5); // 离轴方向、深度 2 m
+        const gtsam::Vector errorValid = factor.evaluateError(current, valid, nullptr, &hValid);
+        expectTrue(std::isfinite(errorValid.norm()), "the inverse-depth factor evaluates a valid point");
+        expectTrue(hValid.col(2).norm() > 1e-3, "rho is observable when the two views have a baseline");
+
+        // 软下界：rho 为负时世界点仍然有限（旧实现的 max 会给出 1e6 的深度）。
+        const gtsam::Point3 behind = factor.worldPoint(gtsam::Vector3(0.1, 0.05, -0.5));
+        expectTrue(behind.allFinite(), "a negative inverse depth still yields a finite world point");
+
+        // 点在当前相机后方：残差有界、雅可比置零（cheirality 分支）。
+        // 把当前帧绕 Y 转 180°，锚点前的点就落到它后方。
+        const gtsam::Pose3 flipped(gtsam::Rot3::Ry(M_PI), gtsam::Point3(0.0, 0.0, 1.0));
+        Eigen::MatrixXd h1;
+        Eigen::MatrixXd h2;
+        const gtsam::Vector errorBehind = factor.evaluateError(flipped, valid, &h1, &h2);
+        expectTrue(errorBehind.norm() < 1e4, "a behind-camera residual is bounded, not 1e9 px");
+        expectTrue(h1.norm() < 1e-9 && h2.norm() < 1e-9,
+                   "a behind-camera point contributes no gradient (cheirality branch)");
+    }
+
+    // ------------------------------------------------------------------
+    // 编排层：非单调的相机时间戳必须被拒收
+    // ------------------------------------------------------------------
+    {
+        myslam::domain::PipelineConfig monotonicConfig = config;
+        monotonicConfig.estimator.name = "imu_only";
+        myslam::vio::VioPipeline pipeline(monotonicConfig);
+
+        auto makeFrame = [](double timestamp)
+        {
+            myslam::domain::Frame frame;
+            frame.timestamp = timestamp;
+            for (int i = 0; i < 10; ++i)
+            {
+                myslam::domain::Observation observation;
+                observation.id = i;
+                observation.uv = myslam::domain::Vec2(100.0 + static_cast<double>(i), 100.0);
+                frame.observations.push_back(observation);
+            }
+            return frame;
+        };
+
+        myslam::domain::ImuSample sample;
+        sample.accel = myslam::domain::Vec3(0.0, 0.0, monotonicConfig.imu.gravityMagnitude);
+        for (int i = 0; i < 100; ++i)
+        {
+            sample.timestamp = 0.005 * static_cast<double>(i);
+            pipeline.feedImu(myslam::domain::ImuSlice{sample, 0.005});
+        }
+        expectTrue(pipeline.stepInitialization(0, makeFrame(0.5), 0.5).tracking, "the monotonic test initializes");
+        const auto first = pipeline.processFrame(1, makeFrame(1.0), 1.0);
+        expectTrue(first.kind != myslam::vio::FrameOutcome::Kind::IGNORED || !first.decision.isKeyframe,
+                   "a forward timestamp is processed");
+        const auto backwards = pipeline.processFrame(2, makeFrame(0.8), 0.8);
+        expectTrue(backwards.kind == myslam::vio::FrameOutcome::Kind::IGNORED,
+                   "a timestamp that goes backwards is rejected");
     }
 
     myslam::flushLogging();

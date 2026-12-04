@@ -264,32 +264,57 @@ namespace myslam::adapters
             return converted;
         }
 
+        /// 回环边的 Huber 阈值。
+        ///
+        /// 鲁棒核作用在白化残差的**欧氏范数**上，回环边是 6 维位姿，
+        /// 因此这里的 δ 必须是 6 维的尺度，而不是一维标准正态的 1.345。
+        /// 若取 1.345，P(χ²₆ ≤ 1.345²) ≈ 0.064 —— 约 94% 的**正确**回环边
+        /// 都会被降权到 ≈0.55，与「放过正确边、按住错边」的意图相反。
+        /// sqrt(χ²₆(0.95)) ≈ 3.55 才是 6 维残差的 95% 分位。
+        ///
+        /// 公开可见：测试需要断言它没有被改回一维值，文档也需要引用同一个数。
+        static constexpr double kLoopHuberDelta = 3.55;
+
     private:
         /// 修正判定阈值：位置 0.1 mm 或姿态 0.1 mrad 以上才算"改写过历史"
         static constexpr double kCorrectionEpsilon = 1e-4;
 
-        /// 回环边的 Huber 阈值。取 1.345 而不是更小：真实回环的残差应当远小于
-        /// 它（正确边残差是厘米级），而错边通常是米级——阈值落在两者之间，
-        /// 既能放过正确边，又能按住错边。
-        static constexpr double kLoopHuberDelta = 1.345;
-
         [[nodiscard]] static gtsam::Key symbolFor(std::size_t index) noexcept { return gtsam::Symbol('x', index); }
 
         /// 每张地图的锚点索引：优先取 covariance 为空的节点，没有则取最早者
+        /**
+         * @brief 每张地图的 gauge 锚点
+         *
+         * 锚点必须是**固定的**：同一个地图在同一件事上只能有一个 gauge。
+         *
+         * 旧实现在「后来节点无协方差且当前锚点有协方差」时替换锚点。这看起来
+         * 是在「跟随调用方显式指定的锚点」，实际上存在一条真正的退化路径：
+         * 首帧带协方差（例如 publishCovariance 开启却没走丢弃分支）时锚点先落在
+         * 节点 0；之后任一次 @c marginalCovariance 抛异常被收口成 @c nullopt
+         * 的节点就会**取代**它。锚点一变，历史轨迹整体平移、且不会报任何错。
+         *
+         * 现在的规则：优先选该地图**最早**的无协方差节点；若全都有协方差，
+         * 用最早加入的那个。一旦确定，不再随后的节点变化。
+         */
         [[nodiscard]] std::map<domain::MapId, std::size_t> anchors() const
         {
             std::map<domain::MapId, std::size_t> anchors;
+            std::map<domain::MapId, bool> hasExplicitAnchor;
             for (std::size_t i = 0; i < nodes_.size(); ++i)
             {
-                const auto it = anchors.find(nodes_[i].map);
+                const domain::MapId map = nodes_[i].map;
+                const auto it = anchors.find(map);
                 if (it == anchors.end())
                 {
-                    anchors.emplace(nodes_[i].map, i);
+                    anchors.emplace(map, i);
+                    hasExplicitAnchor[map] = !nodes_[i].covariance.has_value();
                     continue;
                 }
-                if (!nodes_[i].covariance.has_value() && nodes_[it->second].covariance.has_value())
+                // 只在「还没锁定显式锚点」时接受第一个无协方差节点。
+                if (!hasExplicitAnchor[map] && !nodes_[i].covariance.has_value())
                 {
                     it->second = i;
+                    hasExplicitAnchor[map] = true;
                 }
             }
             return anchors;

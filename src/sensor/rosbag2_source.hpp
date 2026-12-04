@@ -381,7 +381,12 @@ namespace myslam::dataset
             return frame;
         }
 
-        /// CameraInfo: Header → u32 h → u32 w → string model → align8 → u32 dcount → align8 → D[] → K[9] → R[9] → P[12]
+        /// CameraInfo: Header → u32 h → u32 w → string model → u32 dcount → D[] → K[9] → R[9] → P[12]
+        ///
+        /// CDR 里序列长度是 **4 字节对齐的 uint32**，只有元素本体是 8 字节
+        /// 对齐。旧实现在长度前多了一次 @c align(8)：偏移 ≡4 (mod 8) 时会
+        /// 跳 4 字节，把后面的 @c K[0] 低半字读成长度（随后 dCount > 64 被拒，
+        /// 或读出垃圾 D 数组）。@c u32() 内部已自带 align(4)，这里不需要额外对齐。
         inline std::optional<CameraIntrinsics> decodeCameraInfo(std::span<const std::uint8_t> payload)
         {
             if (payload.empty())
@@ -393,9 +398,7 @@ namespace myslam::dataset
             const std::uint32_t height = r.u32();
             const std::uint32_t width = r.u32();
             const std::string model = r.str();
-            r.align(8);
             const std::uint32_t dCount = r.u32();
-            r.align(8);
             if (!r.ok() || dCount > 64)
             {
                 return std::nullopt;
@@ -625,8 +628,9 @@ namespace myslam::dataset
             }
             sqlite3 *db = db_;
             sqlite3_stmt *stmt = nullptr;
-            if (sqlite3_prepare_v2(db, "SELECT data FROM messages WHERE topic_id = ? LIMIT 1", -1, &stmt, nullptr) !=
-                SQLITE_OK)
+            if (sqlite3_prepare_v2(
+                    db, "SELECT data FROM messages WHERE topic_id = ? ORDER BY timestamp ASC, id ASC LIMIT 1", -1,
+                    &stmt, nullptr) != SQLITE_OK)
             {
                 return std::nullopt;
             }

@@ -124,6 +124,21 @@ namespace myslam::domain
                 return false;
             }
 
+            // 重力范数判据。方差小不足以证明静止：恒定横向加速度（匀速转弯、
+            // 斜坡上的匀速运动）方差同样很小，但比力模长偏离 1 g。拿它当重力
+            // 会把那个偏差固化成初始倾角（1 m/s^2 的偏差 ≈ 5.8°）。
+            // 与 ZUPT 判据（fixed_lag_estimator）保持同一形式，容差随噪声缩放。
+            const double accNormTolerance = std::max(0.2, 3.0 * noiseAccel() * rateScale);
+            const double accNormError = std::abs(meanAcc.norm() - imu_.gravityMagnitude);
+            if (enforceStationary && accNormError > accNormTolerance)
+            {
+                mylog::warn("[初始化-步骤1] 比力模长 {:.3f} 与重力 {:.3f} 相差 {:.3f} m/s^2（容差 {:.3f}），"
+                            "不满足静止重力假设，重置样本集",
+                            meanAcc.norm(), imu_.gravityMagnitude, accNormError, accNormTolerance);
+                samples_.clear();
+                return false;
+            }
+
             // 重力对齐：静止时测得的比力方向应对齐世界 +z
             const Vec3 gravityWorld(0.0, 0.0, -imu_.gravityMagnitude);
             const Vec3 expectedUp = -gravityWorld.normalized();
@@ -148,10 +163,27 @@ namespace myslam::domain
             // 均值向量的标准误是 accStd/√n，它对应约 (标准误/g) 弧度的
             // 倾斜误差。这是「能从观测里导出」的量，不需要经验常数。
             //
-            // 夹紧上下限：样本极端干净时不为零（模型误差仍在），样本
-            // 稀疏时也不无限放大。
-            const double meanAccStd = accStd / std::sqrt(static_cast<double>(samples_.size()));
-            alignedTiltSigma_ = std::clamp(meanAccStd / std::max(1e-6, imu_.gravityMagnitude), 1e-4, 0.2);
+            // 下限取 0.5°：静止样本再干净也存在安装角、零偏与未建模加速度，
+            // 把先验压到 1e-4 rad（0.006°）等于声明「倾角完全已知」，
+            // 下游估计器会用它把初始姿态钉死，后续无处可收敛。
+            constexpr double kMinTiltSigmaRad = 0.5 * std::numbers::pi / 180.0;
+            constexpr double kMaxTiltSigmaRad = 0.2;
+            const double accNormDeviation = std::abs(meanAcc.norm() - imu_.gravityMagnitude);
+            if (enforceStationary)
+            {
+                const double meanAccStd = accStd / std::sqrt(static_cast<double>(samples_.size()));
+                alignedTiltSigma_ =
+                    std::clamp(meanAccStd / std::max(1e-6, imu_.gravityMagnitude), kMinTiltSigmaRad, kMaxTiltSigmaRad);
+            }
+            else
+            {
+                // 非静止路径不能用样本方差：匀速直线加速时方差同样很小，
+                // 却完全不能说明重力方向已知。比力模长偏离 g 才是「把加速度
+                // 误当重力」的直接量度：倾角误差 ≈ atan2(|‖f‖−g|, g)。
+                const double tiltFromNorm = std::atan2(accNormDeviation, imu_.gravityMagnitude);
+                alignedTiltSigma_ =
+                    std::clamp(std::max(tiltFromNorm, kMinTiltSigmaRad), kMinTiltSigmaRad, kMaxTiltSigmaRad);
+            }
 
             if (enforceStationary)
             {
@@ -166,12 +198,12 @@ namespace myslam::domain
                             "真实运动，不能作为陀螺零偏先验，已置零并交由估计器在线估计",
                             meanGyro(0), meanGyro(1), meanGyro(2));
 
-                const double accNormDeviation = std::abs(meanAcc.norm() - imu_.gravityMagnitude);
                 if (accNormDeviation > 0.1)
                 {
                     const double tiltDeg =
                         std::atan2(accNormDeviation, imu_.gravityMagnitude) * 180.0 / std::numbers::pi;
-                    mylog::warn("[初始化-步骤2: 重力粗对齐] 比力模长偏离重力 {:.3f} m/s^2，重力方向误差约 {:.1f}°，"
+                    mylog::warn("[初始化-步骤2: 重力粗对齐] 比力模长偏离重力 {:.3f} m/s^2，重力方向误差约 "
+                                "{:.1f}°（倾角先验 σ 已取该量），"
                                 "该偏差会由后续紧耦合优化逐步修正",
                                 accNormDeviation, tiltDeg);
                 }

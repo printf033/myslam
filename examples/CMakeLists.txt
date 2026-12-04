@@ -62,10 +62,11 @@ if(MYSLAM_BUILD_DATASET_TOOLS)
         target_link_libraries(5_loop_closure PRIVATE myslam::myslam_lua)
     endif()
 
-    # TUM RGB-D 数据集：有运动捕捉真值，回放后可直接算 ATE。
-    # 需要 OpenCV 读图，且 gyro 由真值差分合成（数据集无陀螺仪）。
-    add_executable(4_tum_vio 4_tum_vio.cpp)
-    target_link_libraries(4_tum_vio PRIVATE
+    # TUM VI Benchmark（mav0 布局，孪生 EuRoC）：真实 200 Hz 六轴 IMU，
+    # ATE 可直接当作标准 VIO 精度；cam0 是 equidistant 鱼眼，由专门的
+    # ICameraModel 直接消费原始像素，不做预矫正。
+    add_executable(6_tumvi 6_tumvi.cpp)
+    target_link_libraries(6_tumvi PRIVATE
         myslam::myslam
         myslam::replay
         myslam::frontend_cv
@@ -73,6 +74,17 @@ if(MYSLAM_BUILD_DATASET_TOOLS)
         myslam::myslam_sanitized
     )
     if(TARGET myslam::myslam_lua)
-        target_link_libraries(4_tum_vio PRIVATE myslam::myslam_lua)
+        target_link_libraries(6_tumvi PRIVATE myslam::myslam_lua)
+    endif()
+
+    # 外点标记审计：用 mocap 真值复核每一次剔除判定。只读数据，不跑估计器。
+    add_executable(7_outlier_audit 7_outlier_audit.cpp)
+    target_link_libraries(7_outlier_audit PRIVATE
+        myslam::myslam
+        myslam::frontend_cv
+        myslam::myslam_sanitized
+    )
+    if(TARGET myslam::myslam_lua)
+        target_link_libraries(7_outlier_audit PRIVATE myslam::myslam_lua)
     endif()
 endif()

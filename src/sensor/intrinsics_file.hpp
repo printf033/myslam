@@ -336,11 +336,16 @@ namespace myslam::dataset
         // pinholeScale，它与 focal 在数学上互相覆盖，这里以 focal 为准并提示用户。
         if (std::isfinite(scale))
         {
-            estimate.warnings.push_back(intrinsics.isMei()
+            estimate.warnings.push_back(intrinsics.isFisheye()
                                             ? "内参文件同时给出 pinholeScale 与 focal，已按 focal 计算缩放"
                                             : "内参文件给出 pinholeScale，但相机模型为 pinhole，该字段被忽略");
         }
-        if (intrinsics.isMei())
+        // 鱼眼类模型（MEI 与 equidistant）的 fx 是**投影**焦距，虚拟针孔焦距
+        // 是 fx*pinholeScale，因此 focal 只能落到缩放比上。
+        // 旧实现只判 isMei()：equidistant 会落入下面的针孔分支，把投影焦距
+        // 直接覆盖成 focal，同时把 pinholeScale 置回 1——theta 多项式仍按旧
+        // 系数解释，整套鱼眼几何静默错位。
+        if (intrinsics.isFisheye())
         {
             if (!(intrinsics.fx > 0.0) || !(intrinsics.fy > 0.0))
             {

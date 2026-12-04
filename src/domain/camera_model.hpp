@@ -25,6 +25,7 @@
 #include "domain/types.hpp"
 #include <cmath>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string_view>
 
@@ -105,7 +106,7 @@ namespace myslam::domain
               cy_(intrinsics.pinholeCy()),
               width_(intrinsics.imageWidth),
               height_(intrinsics.imageHeight),
-              virtual_(intrinsics.isMei())
+              virtual_(intrinsics.isFisheye())
         {
         }
 
@@ -242,7 +243,12 @@ namespace myslam::domain
 
             double x = xd;
             double y = yd;
-            for (int iteration = 0; iteration < 10; ++iteration)
+            // 迭代是否收敛必须显式记录：契约说「投影不可逆时返回 nullopt」，
+            // 而 10 次迭代用尽或雅可比奇异都不是「解出来了」。旧实现 break 之后
+            // 照样按当前 (x, y) 提升到球面，返回一个 has_value() 为真、却不是解的
+            // 射线——调用方只判 has_value()，毒值会一路传播。
+            bool converged = false;
+            for (int iteration = 0; iteration < 20; ++iteration)
             {
                 const double r2 = x * x + y * y;
                 const double radial = 1.0 + k1_ * r2 + k2_ * r2 * r2;
@@ -260,18 +266,34 @@ namespace myslam::domain
                 const double det = j00 * j11 - j01 * j10;
                 if (std::abs(det) < 1e-12)
                 {
-                    break;
+                    return std::nullopt;
                 }
                 x -= (j11 * ex - j01 * ey) / det;
                 y -= (-j10 * ex + j00 * ey) / det;
+                if (!std::isfinite(x) || !std::isfinite(y))
+                {
+                    return std::nullopt;
+                }
                 if (std::abs(ex) + std::abs(ey) < 1e-12)
                 {
+                    converged = true;
                     break;
                 }
             }
+            if (!converged)
+            {
+                return std::nullopt;
+            }
 
             const double r2 = x * x + y * y;
-            const double d = std::sqrt(std::max(0.0, 1.0 + (1.0 - xi_ * xi_) * r2));
+            // ξ > 1 时 1 + (1-ξ²)r² 的实数域是 r ≤ 1/√(ξ²-1)；超出即「像元在模型
+            // 定义域之外」。把它钳成 0 会得到一条 z < 0 的假射线，必须拒绝。
+            const double radicand = 1.0 + (1.0 - xi_ * xi_) * r2;
+            if (!(radicand > 0.0))
+            {
+                return std::nullopt;
+            }
+            const double d = std::sqrt(radicand);
             const double scale = (xi_ + d) / (1.0 + r2);
             const Vec3 ray(scale * x, scale * y, scale - xi_);
             if (!ray.allFinite())
@@ -281,7 +303,15 @@ namespace myslam::domain
             return ray;
         }
 
-        [[nodiscard]] double focalLengthPx() const noexcept override { return 0.5 * (fx_ + fy_); }
+        /**
+         * @brief 等效焦距（像素/弧度）
+         *
+         * 统一（MEI）模型的近轴映射是 @c m(θ) = sinθ/(ξ + cosθ)，因此
+         * @c dm/dθ|₀ = 1/(1+ξ)：像素/弧度是 @c f/(1+ξ)，不是 @c f。
+         * 直接返回 @c f 会把 MEI 当成 ξ=0 的针孔，ξ=1.58 时换算偏大 2.58 倍，
+         * 所有「像素阈值 → 角度阈值」的调用方都随之失效。
+         */
+        [[nodiscard]] double focalLengthPx() const noexcept override { return 0.5 * (fx_ + fy_) / (1.0 + xi_); }
         [[nodiscard]] Vec2 principalPoint() const noexcept override { return Vec2(cx_, cy_); }
         [[nodiscard]] int imageWidth() const noexcept override { return width_; }
         [[nodiscard]] int imageHeight() const noexcept override { return height_; }
@@ -301,17 +331,173 @@ namespace myslam::domain
     };
 
     /**
+     * @brief Kannala-Brandt 等距投影模型（常见鱼眼标定格式）
+     *
+     * TUM VI、EuRoC 自带的 camchain.yaml 以及 OpenCV 的 @c cv::fisheye 都用它。
+     * 与 MEI 同属「以入射角描述视场」的鱼眼类模型，参数族不同：
+     *
+     * @code
+     * theta   = atan2(sqrt(x^2 + y^2), z)          // 入射角，可超过 90°
+     * theta_d = theta * (1 + k1*theta^2 + k2*theta^4 + k3*theta^6 + k4*theta^8)
+     * u = fx * theta_d * x/r + cx,  v = fy * theta_d * y/r + cy
+     * @endcode
+     *
+     * @par 与针孔的区别
+     *
+     * 针孔把像素半径映射到 @c tan(theta)，theta -> 90° 时发散，物理上做不到大视场；
+     * 本模型映射到 @c theta（近似线性，”等距“即此意），可以描述远超 180° 的相机。
+     * **不能把 k1..k4 填进针孔的 radtan 槽位**：两者数值相同但语义不同，
+     * 混用会让边缘像素静默偏几十度。
+     *
+     * @warning 本类**不**实现 @c IPinholeCalibration。只认针孔重投影的后端
+     * （gtsam @c Cal3_S2）必须改用 @c makeVirtualPinholeModel 叠一层虚拟针孔，
+     * 否则会在装配期被拒绝。
+     */
+    class EquidistantCameraModel final : public ICameraModel
+    {
+    public:
+        explicit EquidistantCameraModel(const camera::CameraIntrinsics &intrinsics)
+            : fx_(intrinsics.fx),
+              fy_(intrinsics.fy),
+              cx_(intrinsics.cx),
+              cy_(intrinsics.cy),
+              k1_(intrinsics.k1),
+              k2_(intrinsics.k2),
+              k3_(intrinsics.k3),
+              k4_(intrinsics.k4),
+              width_(intrinsics.imageWidth),
+              height_(intrinsics.imageHeight)
+        {
+        }
+
+        [[nodiscard]] std::string_view name() const noexcept override { return "equidistant"; }
+
+        [[nodiscard]] std::optional<Vec2> project(const Vec3 &pointCamera) const override
+        {
+            if (!pointCamera.allFinite())
+            {
+                return std::nullopt;
+            }
+            const double rxy = std::hypot(pointCamera.x(), pointCamera.y());
+            // 单位向量的 atan2(rxy, z) 就是入射角；用 atan2 而不是 atan(r/z)，
+            // 后者在 z -> 0（90° 入射）时丢精度、在 z < 0 时给出错误的半平面。
+            const double theta = std::atan2(rxy, pointCamera.z());
+            // 光轴正后方（rxy≈0 且 z<0）时 atan2 给出 π、方向本身不可定义；
+            // 若不拦住，下面的 scale 会取 0 把它投到主点，产出一个「合法」
+            // 却完全错误的像素。
+            if (rxy <= 1e-12 && pointCamera.z() <= 0.0)
+            {
+                return std::nullopt;
+            }
+            if (!(theta >= 0.0) || !std::isfinite(theta))
+            {
+                return std::nullopt;
+            }
+            const double theta2 = theta * theta;
+            const double thetaD = theta * (1.0 + k1_ * theta2 + k2_ * theta2 * theta2 + k3_ * theta2 * theta2 * theta2 +
+                                           k4_ * theta2 * theta2 * theta2 * theta2);
+            if (!std::isfinite(thetaD))
+            {
+                return std::nullopt;
+            }
+            // 光轴上 rxy = 0，方向不可定义；极限是主点
+            const double scale = rxy > 1e-12 ? thetaD / rxy : 0.0;
+            const Vec2 uv(fx_ * scale * pointCamera.x() + cx_, fy_ * scale * pointCamera.y() + cy_);
+            if (!std::isfinite(uv.x()) || !std::isfinite(uv.y()))
+            {
+                return std::nullopt;
+            }
+            return uv;
+        }
+
+        [[nodiscard]] std::optional<Vec3> unproject(const Vec2 &uv) const override
+        {
+            const double mx = (uv.x() - cx_) / fx_;
+            const double my = (uv.y() - cy_) / fy_;
+            if (!std::isfinite(mx) || !std::isfinite(my))
+            {
+                return std::nullopt;
+            }
+            const double rd = std::hypot(mx, my);
+            if (rd < 1e-12)
+            {
+                return Vec3(0.0, 0.0, 1.0);
+            }
+
+            // theta_d(theta) 在 theta ∈ [0, pi) 上对合理系数单调递增，用二分反解。
+            // Newton 对 k4 外推段可能振荡，二分只要求单调性，代价是多几次求值。
+            if (rd > thetaD(std::numbers::pi) || !std::isfinite(rd))
+            {
+                return std::nullopt;
+            }
+            double lo = 0.0;
+            double hi = std::numbers::pi;
+            for (int i = 0; i < 60; ++i)
+            {
+                const double mid = 0.5 * (lo + hi);
+                if (thetaD(mid) < rd)
+                {
+                    lo = mid;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+            const double theta = 0.5 * (lo + hi);
+            const double s = std::sin(theta);
+            const double c = std::cos(theta);
+            // 像素面内方向归一化后抬到单位球面
+            const Vec3 ray(s * mx / rd, s * my / rd, c);
+            if (!ray.allFinite())
+            {
+                return std::nullopt;
+            }
+            return ray;
+        }
+
+        [[nodiscard]] double focalLengthPx() const noexcept override { return 0.5 * (fx_ + fy_); }
+        [[nodiscard]] Vec2 principalPoint() const noexcept override { return Vec2(cx_, cy_); }
+        [[nodiscard]] int imageWidth() const noexcept override { return width_; }
+        [[nodiscard]] int imageHeight() const noexcept override { return height_; }
+
+    private:
+        /// theta_d(theta)：等距投影的像素半径（单位：归一化像素 = r/f）
+        [[nodiscard]] double thetaD(double theta) const noexcept
+        {
+            const double t2 = theta * theta;
+            return theta * (1.0 + k1_ * t2 + k2_ * t2 * t2 + k3_ * t2 * t2 * t2 + k4_ * t2 * t2 * t2 * t2);
+        }
+
+        double fx_;
+        double fy_;
+        double cx_;
+        double cy_;
+        double k1_;
+        double k2_;
+        double k3_;
+        double k4_;
+        int width_;
+        int height_;
+    };
+
+    /**
      * @brief 由内参构造与相机种类一致的模型
      *
      * 这是领域层唯一按相机种类分支的地方。前端与后端都只拿接口。
      */
     [[nodiscard]] inline std::shared_ptr<const ICameraModel> makeCameraModel(const camera::CameraIntrinsics &intrinsics)
     {
-        if (intrinsics.isMei())
+        switch (intrinsics.model)
         {
+        case camera::CameraModel::MEI:
             return std::make_shared<MeiCameraModel>(intrinsics);
+        case camera::CameraModel::EQUIDISTANT:
+            return std::make_shared<EquidistantCameraModel>(intrinsics);
+        case camera::CameraModel::PINHOLE:
+        default:
+            return std::make_shared<PinholeCameraModel>(intrinsics);
         }
-        return std::make_shared<PinholeCameraModel>(intrinsics);
     }
 
     /**

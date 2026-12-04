@@ -319,7 +319,7 @@ namespace myslam::config
         }
 
         /**
-         * @brief 读取相机模型字段（@c model = "pinhole" / "mei"）
+         * @brief 读取相机模型字段（@c model = "pinhole" / "mei" / "equidistant"）
          *
          * 拼错模型名不是可忽略的类型问题：静默退回针孔会让鱼眼图被当作针孔
          * 处理，特征点会堆到镜头边框上（早期实现的真实故障）。因此非法取值
@@ -346,7 +346,8 @@ namespace myslam::config
                 }
                 else
                 {
-                    reportError("{}.model = \"{}\" 不是受支持的相机模型（pinhole / mei）", section, modelName);
+                    reportError("{}.model = \"{}\" 不是受支持的相机模型（pinhole / mei / equidistant）", section,
+                                modelName);
                     ok = false;
                 }
             }

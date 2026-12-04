@@ -33,6 +33,7 @@
 #include "domain/types.hpp"
 #include <cmath>
 #include <cstddef>
+#include <filesystem>
 #include <string>
 
 namespace myslam::domain
@@ -93,7 +94,17 @@ namespace myslam::domain
     struct VisionConfig
     {
         double pixelNoiseSigma{1.0};
-        double huberLossDelta{1.345};
+        /**
+         * @brief Huber 损失阈值（单位：白化后残差的模）
+         *
+         * gtsam `Robust::weight` 的入参是 `whiten(r).norm()`，对 2 维像素残差
+         * 它是一个**二维**范数。1.345 是 1 维正态的 95% 分位常数
+         * （`Φ⁻¹(0.975)`），套到二维上只有 59.5% 的覆盖，会把四成正观观测
+         * 静默降权。二维 95% 对应 `√(χ²₂(0.95)) = √5.991 = 2.448`；
+         * 6 维位姿残差则是 `√(χ²₆(0.95)) = 3.548`（见 pose_graph 的
+         * `kLoopHuberDelta`）。两个数必须用对应维度的值，不能互相代替。
+         */
+        double huberLossDelta{2.448};
 
         /// 优化后外点软门限：连续超限帧数达到 outlierStreakThreshold 才标记
         double maxReprojectionError{8.0};
@@ -192,6 +203,72 @@ namespace myslam::domain
         bool chi2UseLandmarkCovariance{true};
         /// χ² 分位数置信水平（单侧）
         double chi2Confidence{0.95};
+        /**
+         * @brief 外点标记的撤销门槛：连续多少帧像素残差回落到软门限内才解冻
+         *
+         * @par 为什么外点标记必须可撤销
+         *
+         * 被标记为外点的路标不再参与因子构建（@c buildFactors 跳过它），
+         * 因此它的三维坐标从此不再被优化更新。若标记本身是错的——弱视差下
+         * 深度尚未收敛、或某帧出现瞬时遮挡——这个错误**没有自愈路径**：
+         * 路标既不更新也不被重新检验，只能等它随窗口滑出被删除。
+         *
+         * 这与 χ² 门控的初衷相反：门控是为了「拒绝当前不可信的观测」，
+         * 不是「永久否定一个路标」。撤销机制把标记从终态改回可观测状态——
+         * 已标记的路标仍被投影探测，连续多帧自洽即恢复参与优化。
+         *
+         * 探测只用像素残差、不取边际协方差：撤销是低成本的自愈路径，
+         * 若在此处再做一次贝叶斯树回代，每个外点路标每帧都要付 1 ms。
+         *
+         * 取值需明显大于 @c outlierStreakThreshold（默认 3）：标记要连续
+         * 3 帧超限，撤销也应要求更长的连续证据，否则会在边界反复翻转。
+         * 设为 0 关闭撤销，退回「标记即永久」的旧行为。
+         */
+        int outlierRevivalStreakThreshold{6};
+        /**
+         * @brief 撤销门限相对标记软门限的比例（滞回带宽）
+         *
+         * @par 为什么不能与标记共用同一个门限
+         *
+         * 标记用 @c maxReprojectionError（默认 8 px），撤销若也用 8 px，
+         * 残差空间就没有滞回：一个残差在 8 px 上下挟勤的路标会「连续 3 帧
+         * 超限 → 标记 → 连续 6 帧回落 → 撤销 → 再被标记」，形成极限环。
+         * 每次翻转都让该路标在「建因子 / 不建因子」之间切一次，破坏优化
+         * 的可预测性——而可预测性正是把标记当作状态维护的理由。
+         *
+         * 取 0.5 时，8 px 标记 / 4 px 撤销，中间 4 px 是死区：残差停在那里
+         * 时既不加速撤销也不清零计数，路标保持当前状态。
+         */
+        double outlierRevivalRatio{0.5};
+        /**
+         * @brief 外点标记审计日志路径；空表示不写
+         *
+         * @par 为什么把审计放在估计器外面
+         *
+         * 每一次外点标记都是一次「我断定这个观测不可信」的决策，但系统
+         * 从不回头验证这个判断。有 mocap 真值的数据集给了回溯能力：用
+         * 真值位姿重新投影同一个观测，残差仍小就说明它被免杀了。
+         *
+         * 但估计器自己不能做这个判定——它不知道真值。因此它只负责把
+         * 决策现场（时刻、观测像素、当时位姿、当时的 3D 坐标）落盘，
+         * 由离线脚本用真值重放。这样审计逻辑与算法逻辑完全解耦：审计
+         * 的严格程度可以随意改，不需要动估计器，也不会影响任何判定。
+         */
+        std::filesystem::path outlierAuditPath{};
+        /**
+         * @brief 审计对照组：每帧额外记录多少个「被接受」的观测
+         *
+         * @par 没有对照组的审计不可采信
+         *
+         * 只统计被剔除的观测，无法区分两种情形：门控真的挑出了坏观测，
+         * 还是审计工具本身把一切都算成大残差。加入一组同样用真值位姿复核、
+         * 但没有被剔除的观测，才有基线可比：若两组残差分布明显分离，门控
+         * 有效；若重叠，说明门控在乱杀。
+         *
+         * 取 0 表示不记录对照组。每帧最多记录这么多条，避免文件随观测数
+         * 线性膨胀。
+         */
+        int outlierAuditAcceptedPerFrame{0};
 
         // 前端几何校验与空间均匀化
         /// 是否用基础矩阵 RANSAC 剔除几何不一致的跟踪点
@@ -251,7 +328,7 @@ namespace myslam::domain
         double initialHeightMeters{1.0};
 
         /// 初始速度（世界上系，m/s）。默认零，适用于从静止开始的序列；
-        /// 从运动开始的序列（如 TUM RGB-D 手持数据）必须给出真值速度，
+        /// 从运动开始的序列（如手持数据集）必须给出真值速度，
         /// 否则预积分预测会系统性偏离视觉观测，零偏估计被迫代偿而发散。
         Vec3 initialVelocity = Vec3::Zero();
 
@@ -500,6 +577,17 @@ namespace myslam::domain
         std::size_t neesSamples{0};
         /// 位置 NEES 均值；理论期望值 = 3（三维位置自由度）
         double neesMean{0.0};
+
+        /// 姿态 RMSE（度）；无真值姿态时为 0
+        double rotationRmseDeg{0.0};
+        /// 首个样本的位置误差 (m)：世界系锚点是否与真值一致
+        ///
+        /// 仿真 ATE 不做 SE(3) 对齐（错位本身也要被度量），因此这个量就是
+        /// 后续 RMSE 的常值底噪。它大而 RMSE 不大，说明误差主要来自锚点
+        /// （例如 initialHeightMeters 与轨迹起点不同），而不是估计器。
+        double anchorOffsetMeters{0.0};
+        /// 首个样本的姿态误差（度），同上
+        double anchorRotationDeg{0.0};
     };
 
     /**

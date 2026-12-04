@@ -208,7 +208,6 @@ namespace myslam::vio
             // 就是同一约束在因子图里被计两次信息，估计器会过度自信。
             const std::size_t deduped =
                 dedupeActiveTracks(validRaw, validIds, validObservations, validPrevNormalized, validCurNormalized);
-            const std::size_t trackedValid = validRaw.size();
 
             // 3. 补点
             //
@@ -250,7 +249,6 @@ namespace myslam::vio
                 "[特征跟踪] 帧 #{}: 跟踪 {}/{} 点, RANSAC 剔除 {}, 去重 {}, 预补 {}, 新增 {}, 模型拒绝 {}, 保留 {}",
                 frameIndex, trackedCount, prevCount, ransacRemoved, deduped, preAdded, addedFresh, rejected,
                 out.size());
-            (void)trackedValid;
             return true;
         }
 
@@ -298,14 +296,42 @@ namespace myslam::vio
                                             std::vector<cv::Point2f> &rawPoints, std::vector<int> &ids,
                                             std::vector<domain::Observation> &observations)
         {
-            const double focal = std::max(1e-6, target_->focalLengthPx());
+            // 归一化坐标的像素当量取自**源**模型：这些点由 source->unproject
+            // 产生、残差也是源图像的像素，与 target 的焦距（含虚拟针孔缩放）
+            // 无关。用 target 会让阈值随 pinholeScale 漂移——subt 配置下
+            // source 758px / target 303px，同一阈值能差 2.5 倍。
+            const double focal = std::max(1e-6, source_->focalLengthPx());
             const double threshold = std::max(1e-9, vision_.ransacThresholdSigma * vision_.pixelNoiseSigma / focal);
 
-            std::vector<uchar> inlierMask;
+            // 退化射线（z≈0）写入的是 NaN 占位。不先剔掉它们，
+            // 整个 F 矩阵会被 NaN 污染成空矩阵，下面会静默放弃本帧几何校验。
+            std::vector<cv::Point2f> validPrev;
+            std::vector<cv::Point2f> validCur;
+            std::vector<std::size_t> validIndex;
+            validPrev.reserve(prevNormalized.size());
+            validCur.reserve(curNormalized.size());
+            validIndex.reserve(prevNormalized.size());
+            for (std::size_t i = 0; i < prevNormalized.size(); ++i)
+            {
+                if (!std::isfinite(prevNormalized[i].x) || !std::isfinite(prevNormalized[i].y) ||
+                    !std::isfinite(curNormalized[i].x) || !std::isfinite(curNormalized[i].y))
+                {
+                    continue;
+                }
+                validPrev.push_back(prevNormalized[i]);
+                validCur.push_back(curNormalized[i]);
+                validIndex.push_back(i);
+            }
+            if (validPrev.size() < 8)
+            {
+                return 0;
+            }
+
+            std::vector<uchar> validMask;
             try
             {
-                cv::findFundamentalMat(prevNormalized, curNormalized, cv::FM_RANSAC, threshold,
-                                       vision_.ransacConfidence, inlierMask);
+                cv::findFundamentalMat(validPrev, validCur, cv::FM_RANSAC, threshold, vision_.ransacConfidence,
+                                       validMask);
             }
             catch (const cv::Exception &error)
             {
@@ -313,20 +339,23 @@ namespace myslam::vio
                 return 0;
             }
 
-            if (inlierMask.size() != prevNormalized.size())
+            if (validMask.size() != validPrev.size())
             {
                 return 0;
             }
 
+            // 退化射线从本轮校验里排除，但**不**当外点剔除：它们仍是有效观测。
+            std::vector<uchar> inlierMask(prevNormalized.size(), 1);
             std::size_t inliers = 0;
-            for (uchar value : inlierMask)
+            for (std::size_t k = 0; k < validMask.size(); ++k)
             {
-                if (value != 0)
+                inlierMask[validIndex[k]] = validMask[k];
+                if (validMask[k] != 0)
                 {
                     ++inliers;
                 }
             }
-            const std::size_t total = inlierMask.size();
+            const std::size_t total = validMask.size();
             const std::size_t minimumInliers = std::max<std::size_t>(8, total / 4);
             if (inliers < minimumInliers)
             {

@@ -37,6 +37,7 @@
 
 #include "domain/camera_model.hpp"
 #include "domain/config.hpp"
+#include "domain/geometry.hpp"
 #include "domain/types.hpp"
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -317,6 +318,7 @@ namespace myslam::frontend
                     continue;
                 }
                 cooldown_[candidate.id] = current.timestamp;
+                pruneCooldown(current.timestamp);
                 constraints.push_back(*constraint);
                 if (constraints.size() >= maxCount)
                 {
@@ -368,6 +370,9 @@ namespace myslam::frontend
             std::size_t notCoincident{0}; ///< 相对平移过大（重复纹理）
             std::size_t accepted{0};
             /// 每次 RANSAC 的内点数（含未通过门限的），用于判断门限是否合理
+            /// 直方图/被拒样本只保留最近若干条：它们只服务诊断，无界累积
+            /// 会让长序列的常驻内存随运行时长线性增长。
+            static constexpr std::size_t kMaxDiagnosticSamples = 4096;
             std::vector<int> inlierHistogram;
             /// 通过门限但被「非重访」拒绝时的相对平移距离
             std::vector<double> rejectedTranslations;
@@ -497,7 +502,12 @@ namespace myslam::frontend
                 const cv::Point3f &point = previous.mapPoints[i];
                 const domain::Vec3 world(point.x, point.y, point.z);
                 const domain::Vec3 cameraPoint = R_cw * (world - center);
-                if (cameraPoint.z() <= config_.minMapPointDepth || cameraPoint.norm() > config_.maxMapPointDepth)
+                // 远近要用**距离**判，不能用 z 当深度：鱼眼（subt 半视场约 82°）
+                // 下 z = range·cosθ，θ=60° 时 z 只有 range 的一半，把 z 当深度
+                // 会把周边真实点当成「太远」丢掉。前方判定用 z > 0（保守地只保留
+                // 前半球），远近一律用 range。
+                if (!(cameraPoint.z() > 0.0) || cameraPoint.norm() <= config_.minMapPointDepth ||
+                    cameraPoint.norm() > config_.maxMapPointDepth)
                 {
                     continue;
                 }
@@ -547,6 +557,10 @@ namespace myslam::frontend
             matcher_->knnMatch(current.descriptors, previous.descriptors, matches, 2);
             const domain::Vec3 center1 = cameraCenter(previous.pose);
             const domain::Vec3 center2 = cameraCenter(current.pose);
+            // 像素 ↔ 角度的换算用模型的近轴雅可比（MEI 是 f/(1+ξ)）。
+            // 这是一个局部线性近似：离轴较远时真实比例会变，但这里只用来
+            // 给「基线角是否足够」定一个量级门限，近轴近似足够且与像素阈值
+            // 同源（比手写常数可靠）。
             const double focal = model_->focalLengthPx();
             const double minParallaxRad = config_.minTriangulationParallaxPx / std::max(1.0, focal);
             const double maxDepth = config_.maxMapPointDepth;
@@ -575,7 +589,10 @@ namespace myslam::frontend
                 }
                 const domain::Vec3 dir1 = rayToWorld(ray1, previous.pose);
                 const domain::Vec3 dir2 = rayToWorld(ray2, current.pose);
-                if (dir1.dot(dir2) < std::cos(minParallaxRad))
+                // 视差不足（夹角 < 阈值）就跳过。判据统一在
+                // domain::hasSufficientParallax 里定义：cos 单调递减，取反会把
+                // 真实视差全丢掉、只留纯旋转的退化对。
+                if (!domain::hasSufficientParallax(dir1, dir2, minParallaxRad))
                 {
                     continue;
                 }
@@ -623,8 +640,17 @@ namespace myslam::frontend
             // 回环召回率因此被「候选帧恰好点少」这件事卡住，而不是被匹配
             // 质量卡住。邻域合并后，候选代表的是「这一小段时间的局部地图」，
             // 与它是否恰好在某帧上看到足够多的点是两件事。
+            // 邻域合并的上界必须排除**当前帧自身**：candidate = entries_.back()
+            // 时，把当前帧的 mapPoints 并进 localDescriptors 会让同一描述子
+            // 距离为 0、稳定通过比值检验，PnP 于是精确复现 VIO 位姿、内点虚增，
+            // 而 badCorrection 门控因残差近零全部放行——约束不再独立。
+            if (entries_.size() >= 2 && candidateIndex + 1 >= entries_.size())
+            {
+                return std::nullopt;
+            }
+            const std::size_t lastEligible = entries_.size() >= 2 ? entries_.size() - 2 : 0;
             const std::size_t lo = candidateIndex >= kNeighborhoodRadius ? candidateIndex - kNeighborhoodRadius : 0;
-            const std::size_t hi = std::min(entries_.size() - 1, candidateIndex + kNeighborhoodRadius);
+            const std::size_t hi = std::min(lastEligible, candidateIndex + kNeighborhoodRadius);
             // 世界系 -> 候选帧机体系。地图点的世界坐标是「加入索引那一刻」由
             // 估计器位姿三角化的，这个变换把它们一次性搬到候选帧自己的坐标系，
             // 约束从此与任何全局坐标无关。
@@ -713,13 +739,65 @@ namespace myslam::frontend
                                                    static_cast<double>(0.99), inliers, cv::SOLVEPNP_EPNP);
             if (solved)
             {
-                stats_.inlierHistogram.push_back(static_cast<int>(inliers.size()));
+                appendBounded(stats_.inlierHistogram, static_cast<int>(inliers.size()));
             }
             if (!solved || static_cast<int>(inliers.size()) < config_.minInliers)
             {
                 ++rejectedPnP_;
                 ++stats_.lowInliers;
                 return std::nullopt;
+            }
+
+            // 内点深度合法性：RANSAC 只看重投影残差，一个落在相机后方的
+            // 「镜像解」仍可能内点很多。把内点用 bodyPSensor 转到候选相机系，
+            // 要求 z > 0（相机前方）。
+            {
+                const domain::Pose candidateFromCamera = candidate.pose * bodyPSensor_;
+                const domain::Pose cameraFromCandidate = candidateFromCamera.inverse();
+                std::size_t behind = 0;
+                for (const int index : inliers)
+                {
+                    const cv::Point3f &point = objectPoints[static_cast<std::size_t>(index)];
+                    const domain::Vec3 inCandidate(point.x, point.y, point.z);
+                    const domain::Vec3 inCamera = cameraFromCandidate * inCandidate;
+                    if (!(inCamera.z() > 0.0) || !inCamera.allFinite())
+                    {
+                        ++behind;
+                    }
+                }
+                if (behind * 10 > inliers.size())
+                {
+                    ++rejectedPnP_;
+                    ++stats_.nonFinite;
+                    return std::nullopt;
+                }
+            }
+
+            // 内点重投影 RMS：RANSAC 阈值只管「单个点能不能算内点」，
+            // 一组系统性偏移的匹配仍能凑出足够内点。均方根才是「这一对
+            // 关键帧到底对得上不上」的整体判据，也是 LoopConstraint 里
+            // @c meanReprojectionPx 一直以来被写死为 0 的那个量。
+            double meanReprojectionPx = 0.0;
+            {
+                std::vector<cv::Point2f> reprojected;
+                cv::projectPoints(objectPoints, rvec, tvec, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), reprojected);
+                double sumSquared = 0.0;
+                for (const int index : inliers)
+                {
+                    const double dx = static_cast<double>(reprojected[static_cast<std::size_t>(index)].x) -
+                                      static_cast<double>(imagePoints[static_cast<std::size_t>(index)].x);
+                    const double dy = static_cast<double>(reprojected[static_cast<std::size_t>(index)].y) -
+                                      static_cast<double>(imagePoints[static_cast<std::size_t>(index)].y);
+                    sumSquared += dx * dx + dy * dy;
+                }
+                meanReprojectionPx = std::sqrt(sumSquared / static_cast<double>(inliers.size())) *
+                                     std::max(1.0, model_->focalLengthPx());
+                if (!std::isfinite(meanReprojectionPx) || meanReprojectionPx > config_.maxReprojectionPx)
+                {
+                    ++rejectedPnP_;
+                    ++stats_.nonFinite;
+                    return std::nullopt;
+                }
             }
 
             // solvePnP 求的是「候选机体系点 -> 当前相机系」：p_cam = R*p_body + t。
@@ -781,7 +859,7 @@ namespace myslam::frontend
             // 在物理上根本不是同一处——洞穴的长直走廊与重复岩壁会让描述子
             // 大量误匹配，而 RANSAC 仍能给出一组自洽内点。这类边不会让轨迹
             // 更准，只会把它拉向一个不存在的构型，因此在这里直接拒绝。
-            stats_.rejectedTranslations.push_back(constraint.relative.position.norm());
+            appendBounded(stats_.rejectedTranslations, constraint.relative.position.norm());
             if (constraint.relative.position.norm() > kMaxLoopTranslationMeters)
             {
                 ++rejectedPnP_;
@@ -790,7 +868,7 @@ namespace myslam::frontend
             }
             ++stats_.accepted;
             constraint.inliers = static_cast<int>(inliers.size());
-            constraint.meanReprojectionPx = 0.0;
+            constraint.meanReprojectionPx = meanReprojectionPx;
             ++loopCount_;
             return constraint;
         }
@@ -828,6 +906,39 @@ namespace myslam::frontend
         cv::Ptr<cv::BFMatcher> matcher_;
         std::deque<Entry> entries_;
         std::map<domain::KeyframeId, double> cooldown_;
+
+        /**
+         * @brief 丢弃已经失效的冷却记录
+         *
+         * 冷却只对「最近 candidateCooldownSeconds 内被采纳过的候选」有意义。
+         * 不清理时这张表会随运行时长按关键帧数无界增长（长序列上是稳定的
+         * 内存泄漏），而它里面绝大多数条目早已过期。
+         */
+        template <typename T>
+        static void appendBounded(std::vector<T> &sink, const T &value)
+        {
+            if (sink.size() >= RejectionStats::kMaxDiagnosticSamples)
+            {
+                sink.erase(sink.begin(), sink.begin() + static_cast<std::ptrdiff_t>(sink.size() / 2));
+            }
+            sink.push_back(value);
+        }
+
+        void pruneCooldown(double now)
+        {
+            const double limit = now - config_.candidateCooldownSeconds;
+            for (auto it = cooldown_.begin(); it != cooldown_.end();)
+            {
+                if (it->second < limit)
+                {
+                    it = cooldown_.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
         std::size_t loopCount_{0};
         std::size_t rejectedPnP_{0};
         std::size_t evicted_{0};

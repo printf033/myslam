@@ -14,6 +14,7 @@
 #include "domain/ports.hpp"
 #include "domain/types.hpp"
 #include "logger.hpp"
+#include <algorithm>
 #include <cmath>
 
 namespace myslam::domain
@@ -44,6 +45,7 @@ namespace myslam::domain
             // 显式基线标志：不能用 latestTime_ <= 0 当哨兵，相对时间戳从 0 开始是合法值
             if (!hasBaseline_)
             {
+                mylog::debug("[高频外推] 无基线，首条切片 t={:.6f}s 只作为基线不积分", slice.sample.timestamp);
                 latestTime_ = slice.sample.timestamp;
                 state_.timestamp = slice.sample.timestamp;
                 hasBaseline_ = true;
@@ -73,17 +75,40 @@ namespace myslam::domain
             const Vec3 unbiasedGyro = slice.sample.gyro - state_.bias.gyro;
             const Vec3 unbiasedAcc = slice.sample.accel - state_.bias.accel;
 
-            // 姿态前向更新: R_{t+dt} = R_t * Exp(omega * dt)
-            state_.pose.orientation = state_.pose.orientation * exponentialMap(unbiasedGyro * dt);
+            // 区间起点：跨相机时刻切分时残余段的起点是上一帧的截断点。
+            const double from = std::isfinite(slice.from) ? slice.from : slice.sample.timestamp;
 
-            // 比力变换到世界系并加上重力: a_w = R * (a_b - ba) + g
-            const Vec3 accWorld = state_.pose.orientation * unbiasedAcc + gravity_;
+            // 本机防护：若切片起点早于上次输出时刻（重复投递、窗口重放、
+            // 调用方漏了 TimeSynchronizer 的去重），直接跳把时间戳倒退且位置
+            // 被重复积分。本组件是可独立使用的端口，不能依赖上游兜底。
+            if (hasBaseline_ && from < latestTime_ - 1e-12)
+            {
+                const double overlap = latestTime_ - from;
+                if (overlap >= dt)
+                {
+                    mylog::debug("[高频外推] 切片 [{:.6f}, {:.6f}) 已被消费过（当前基线 {:.6f}），本步不推进", from,
+                                 from + dt, latestTime_);
+                    return state_;
+                }
+                mylog::debug("[高频外推] 切片起点 {:.6f} 早于基线 {:.6f}，裁掉 {:.6f}s 重叠段", from, latestTime_,
+                             overlap);
+                dt -= overlap;
+            }
+            const double effectiveFrom = std::max(from, latestTime_);
 
+            // 中点姿态 + 端点姿态各用一次：位置项用区间中点姿态算加速度
+            // （配 ½aΔt² 时误差主项 ½(ω×f_b)Δt³ 被消掉），状态里的姿态仍推
+            // 到区间终点。旧实现用“终点姿态 + 旧速度”属于混搭，误差阶说不清。
+            const Eigen::Quaterniond startOrientation = state_.pose.unitOrientation();
+            const Eigen::Quaterniond midOrientation = startOrientation * exponentialMap(0.5 * unbiasedGyro * dt);
+            const Vec3 accWorld = midOrientation * unbiasedAcc + gravity_;
+
+            state_.pose.orientation = startOrientation * exponentialMap(unbiasedGyro * dt);
             state_.pose.position += state_.velocity * dt + 0.5 * accWorld * dt * dt;
             state_.velocity += accWorld * dt;
-            // 积分结果对应区间的**终点**（sample 覆盖 [t, t+dt)），
-            // 因此时间戳必须取 t + dt；取起点会让每条外推输出恒定滞后一步。
-            state_.timestamp = slice.sample.timestamp + dt;
+            // 积分结果对应区间的**终点**（sample 覆盖 [from, from+dt)），
+            // 因此时间戳必须取 from + dt；取起点会让每条外推输出恒定滞后一步。
+            state_.timestamp = effectiveFrom + dt;
             latestTime_ = state_.timestamp;
             return state_;
         }

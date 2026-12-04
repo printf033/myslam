@@ -19,6 +19,15 @@ if(TARGET myslam::myslam_lua)
 endif()
 add_test(NAME myslam_intrinsics_test COMMAND myslam_intrinsics_test)
 
+# mav0 读取器（TUM VI / EuRoC 布局）只需标准库与 Eigen：测试自己写临时
+# fixture，不依赖任何下载数据，因此任何配置下都可构建。
+add_executable(myslam_mav0_test test_mav0_dataset.cpp)
+target_link_libraries(myslam_mav0_test PRIVATE
+    myslam::myslam
+    myslam::myslam_sanitized
+)
+add_test(NAME myslam_mav0_test COMMAND myslam_mav0_test)
+
 # myslam_config_test 需要真实的 Lua 运行时：MYSLAM_ENABLE_LUA 为 OFF 时
 # lua_config.hpp 会退化为桩实现，load() 恒返回失败，任何断言都无意义。
 # 因此这里不注册该测试，而不是让它以失败的形式出现在 CI 里。
@@ -101,4 +110,15 @@ if(MYSLAM_BUILD_DATASET_TOOLS)
         myslam::myslam_sanitized
     )
     add_test(NAME myslam_dynamic_init_test COMMAND myslam_dynamic_init_test)
+endif()
+
+# 三维视图的交互契约。依赖 OpenCV（putText/Mat），故与数据集工具同门控：
+# 不开 MYSLAM_BUILD_DATASET_TOOLS 时核心测试链不该被 OpenCV 拖进来。
+if(MYSLAM_BUILD_DATASET_TOOLS)
+    add_executable(myslam_cloud_view_test test_cloud_view.cpp)
+    target_link_libraries(myslam_cloud_view_test PRIVATE
+        myslam::viz
+        myslam::myslam_sanitized
+    )
+    add_test(NAME myslam_cloud_view_test COMMAND myslam_cloud_view_test)
 endif()

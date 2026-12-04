@@ -27,6 +27,10 @@ namespace myslam::vio
         double pixelNoiseSigma{1.0};
         double imuRateHz{200.0};
         double gravityMagnitude{9.81};
+        /// 仿真器注入的真实（非估计的）IMU 零偏。默认值与历史行为一致；
+        /// 置为非零可以让回归测试断言估计器解出的零偏方向与大小。
+        domain::Vec3 accelBias{0.04, -0.03, 0.02};
+        domain::Vec3 gyroBias{0.003, -0.002, 0.001};
     };
 
     /// 配置镜像 -> 仿真器参数

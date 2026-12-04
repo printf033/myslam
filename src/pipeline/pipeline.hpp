@@ -53,6 +53,19 @@ namespace myslam::vio
 {
 
     /**
+     * @brief 段重建后的地图世代号
+     *
+     * 坐标系连续（新段继承上一段终态）时沿用同一个编号；坐标系作废时必须
+     * 由**上一段**的编号 +1，而不是让新构造的流水线从它自己的 0 再递增——
+     * 后者每次重建都得到 1，两套互不相关的地图会撞号，位姿图的 (map,id)
+     * 键与跨地图过滤同时失效。
+     */
+    [[nodiscard]] inline domain::MapId generationAfterRebuild(domain::MapId previousMap, bool continuous) noexcept
+    {
+        return continuous ? previousMap : previousMap + 1;
+    }
+
+    /**
      * @brief 初始化阶段单帧推进的结果
      */
     struct InitOutcome
@@ -154,6 +167,7 @@ namespace myslam::vio
                 return;
             }
             mylog::debug("[流水线] 估计器={}, 观测模型={}", estimator_->name(), model_->name());
+            validateDynamicInitializerAgainstModel();
         }
 
         /**
@@ -195,11 +209,36 @@ namespace myslam::vio
                 estimator_.reset();
                 model_.reset();
             }
+            validateDynamicInitializerAgainstModel();
         }
 
         /// 估计器与观测模型都必须存在；缺一个就让流水线明确无效
         [[nodiscard]] bool valid() const noexcept { return estimator_ != nullptr && model_ != nullptr; }
 
+    private:
+        /**
+         * @brief 动态初始化器只对针孔观测模型成立
+         *
+         * 视觉惯性初始化内部用 `pinholeFx/Cx/Cy` 做本质矩阵分解、三角化与
+         * PnP。若后端声明的是原始 MEI 模型（只支持全向重投影的估计器），
+         * 前端输出的是鱼眼像素，用针孔内参解释会整体错位——而且不会报错。
+         * 这里显式禁用而不是让它静默跑错。
+         */
+        void validateDynamicInitializerAgainstModel()
+        {
+            if (!dynamicInitializer_ || !model_)
+            {
+                return;
+            }
+            if (dynamic_cast<const domain::IPinholeCalibration *>(model_.get()) == nullptr)
+            {
+                mylog::warn("[流水线] 动态初始化只支持针孔观测模型，当前为 '{}'；已禁用动态初始化",
+                            std::string(model_->name()));
+                dynamicInitializer_.reset();
+            }
+        }
+
+    public:
         [[nodiscard]] const std::string &error() const noexcept { return error_; }
 
         /// 高层是否处于追踪状态
@@ -287,11 +326,11 @@ namespace myslam::vio
                 {
                     if (config_.initialization.timeoutSeconds > 0.0)
                     {
-                        if (initDeadline_ < 0.0)
+                        if (!initDeadline_.has_value())
                         {
                             initDeadline_ = timestamp + config_.initialization.timeoutSeconds;
                         }
-                        outcome.relaxed = timestamp >= initDeadline_;
+                        outcome.relaxed = timestamp >= *initDeadline_;
                     }
                     outcome.aligned = initializer_.tryGravityAlignment(alignedPose, alignedBias, !outcome.relaxed);
                 }
@@ -440,6 +479,18 @@ namespace myslam::vio
                     }
                 }
 
+                // 反投影失败的点被静默跳过；若只剩不足 2 条射线，下面的
+                // 张角恒为 0 会落进「夹角不足」分支，把「模型不可反投影」
+                // 报成「视差不够」，而且永远重试不出结果。这里显式区分。
+                // 门控本身被配置关闭（阈值 <= 0）时不介入。
+                const double minSpreadRad = config_.initialization.minInitSpreadDeg * std::numbers::pi / 180.0;
+                if (minSpreadRad > 0.0 && rays.size() < 2)
+                {
+                    mylog::warn("[流水线] 初始化门控：{} 个观测中仅 {} 条射线可反投影，无法评估视场张角", obs.size(),
+                                rays.size());
+                    return outcome;
+                }
+
                 double maxSpreadRad = 0.0;
                 for (std::size_t i = 0; i < rays.size(); ++i)
                 {
@@ -451,7 +502,6 @@ namespace myslam::vio
                     }
                 }
 
-                const double minSpreadRad = config_.initialization.minInitSpreadDeg * std::numbers::pi / 180.0;
                 if (maxSpreadRad < minSpreadRad)
                 {
                     mylog::debug("[流水线] 初始化门控：射线最大夹角 {:.2f}° < {:.2f}°，延迟初始化",
@@ -480,14 +530,29 @@ namespace myslam::vio
             propagator_.reset(initialState);
             // 首帧也要进位姿图：它是这张地图的 gauge 锚点，也是下一条边的
             // 起点。若只登记后续帧，第一条边会因为 from 节点不存在而被丢弃。
-            registerPoseGraphNode(firstKeyframe, initialState, initialCovariance);
+            // 计时独立成段：这段属于位姿图而不是初始化，混进 kInitialization
+            // 会让「哪一段在变慢」在首帧上归错账。
+            {
+                const domain::StageTimings::Scoped poseGraphTimer(timings_, domain::TimingStage::kPoseGraph);
+                registerPoseGraphNode(firstKeyframe, initialState, initialCovariance);
+            }
+            indexKeyframe(firstKeyframe);
             lastPoseGraphObservations_ = firstKeyframe.observations;
             lastState_ = initialState;
+            lastStateObservations_ = frame.observations;
             lastKeyframeId_ = keyframeId;
             lastKeyframeObservations_ = frame.observations;
             lastKeyframeTimestamp_ = timestamp;
+            baselineTimestamp_ = timestamp;
+            hasLastKeyframe_ = true;
             clearImuWindow();
             tracking_ = true;
+            // 初始化窗口的缓存到此为止只是内存：保留它们会让「上一次初始化
+            // 残留」在下一次 reset() 前一直可被误读，也白占一份观测拷贝。
+            initFrames_.clear();
+            initImu_.clear();
+            dynamicInitialState_.reset();
+            dynamicInitialCovariance_.reset();
             // 先验只用于本次启动；后续若再次重置，由 reset() 重新采集当前状态。
             initialHint_.reset();
 
@@ -517,6 +582,20 @@ namespace myslam::vio
                 return outcome;
             }
 
+            // 相机时间戳必须单调递增。非单调会让 selector 的
+            // `dt < minKeyframeInterval` 恒真 → 永不插帧（静默停摆），
+            // 而估计器的预积分区间也会随之与关键帧时间戳错位。
+            if (hasLastFrameTimestamp_ && timestamp <= lastFrameTimestamp_)
+            {
+                ++nonMonotonicFrames_;
+                mylog::warn("[流水线] 相机时间戳非单调 ({} <= {})，拒收本帧（累计 {} 次）", timestamp,
+                            lastFrameTimestamp_, nonMonotonicFrames_);
+                outcome.kind = FrameOutcome::Kind::IGNORED;
+                return outcome;
+            }
+            lastFrameTimestamp_ = timestamp;
+            hasLastFrameTimestamp_ = true;
+
             if (imuWindowOverdue_)
             {
                 // IMU 窗口已超过保留时限：再拖下去要么丢积分前缀（破坏
@@ -524,11 +603,21 @@ namespace myslam::vio
                 // 时间戳错位），要么无界增长。强制插一个关键帧把这段区间
                 // 完整交给估计器消费掉。视觉中断时这一帧可以没有观测——
                 // 只有 IMU 因子也是有效的一步。
-                outcome.decision = {true, "IMU 窗口到达保留时限，强制插入关键帧以完整消费积分区间", 0.0, 1.0};
+                //
+                // 统计量必须用真实值：写死 {0.0, 1.0} 会伪造「完美共视、
+                // 零视差」，与 keyframe_selector 刻意回传真实统计量的理由
+                // 自相矛盾——那份统计一旦被接进零速判据，就会把「正在快速
+                // 运动」读成「静止」。用 selector 的结果再加理由字符串。
+                outcome.decision = selector_.evaluate(frame, lastKeyframeObservations_, baselineTimestamp_);
+                outcome.decision.isKeyframe = true;
+                outcome.decision.reason = "IMU 窗口到达保留时限，强制插入关键帧以完整消费积分区间";
             }
             else
             {
-                outcome.decision = selector_.evaluate(frame, lastKeyframeObservations_, lastKeyframeTimestamp_);
+                // 用 baselineTimestamp_ 而不是 lastKeyframeTimestamp_：后者
+                // 无条件跟随本帧，而 lastKeyframeObservations_ 在空观测关键帧
+                // 时可能保留更早一帧——dt 与视差会因此量不同的基线。
+                outcome.decision = selector_.evaluate(frame, lastKeyframeObservations_, baselineTimestamp_);
             }
             if (!outcome.decision.isKeyframe)
             {
@@ -541,6 +630,11 @@ namespace myslam::vio
                 outcome.kind = FrameOutcome::Kind::KEYFRAME_SKIPPED;
                 return outcome;
             }
+
+            // 注：「IMU 窗口是否覆盖 [上一关键帧, 本帧]」的判定在估计器内部
+            // 完成（它直接用 pim_->deltaTij() 与关键帧时间差比较，比在编排层
+            // 从窗口首尾反推更准确，也不会误伤不消费 IMU 的后端）。
+            // 估计器判定不覆盖时返回 SKIPPED，下面的分支会丢弃这段窗口。
 
             domain::Keyframe keyframe;
             keyframe.id = keyframeId;
@@ -602,14 +696,23 @@ namespace myslam::vio
                     lastKeyframeObservations_ = frame.observations;
                 }
                 lastKeyframeTimestamp_ = timestamp;
+                hasLastKeyframe_ = true;
+                indexKeyframe(keyframe);
+                lastStateObservations_ = frame.observations;
+                // 基线时刻只在「基线观测真的更新」时前进，与
+                // lastKeyframeObservations_ 的保留策略保持一致。
+                if (!frame.observations.empty())
+                {
+                    baselineTimestamp_ = timestamp;
+                }
                 clearImuWindow();
                 consecutiveLocalRebuilds_ = 0;
                 // 成功的一帧取消丢失计时：宽限是「连续失败」的容忍，而不是
                 // 「累计失败次数」的预算。否则长时间运行里零星的单帧失败会
                 // 累积到超时，在图像其实一直正常的情况下把坐标系切成两段。
-                lostSince_ = -1.0;
                 visualOutageWarned_ = false;
                 graceWarned_ = false;
+                lostSince_.reset();
                 outcome.pose = result.state->pose;
                 outcome.poseCovariance = result.poseCovariance;
                 outcome.kind = FrameOutcome::Kind::KEYFRAME_OPTIMIZED;
@@ -618,13 +721,17 @@ namespace myslam::vio
             case domain::StepStatus::RECOVERED:
                 // 估计器已局部恢复：坐标系连续，但本帧不产出位姿。
                 // 刻意不更新上一关键帧基线，让下一次三角化的基线更长。
-                lostSince_ = -1.0;
+                lostSince_.reset();
                 visualOutageWarned_ = false;
                 graceWarned_ = false;
                 outcome.kind = FrameOutcome::Kind::KEYFRAME_RECOVERED;
                 return outcome;
 
             case domain::StepStatus::SKIPPED:
+                // 刻意保留 imuWindow_：估计器跳过本帧的常见原因是「积分区间
+                // 还不覆盖到本帧时刻」，下一帧的窗口比这一帧更长，可能就够
+                // 了。真正的断档由 TimeSynchronizer 的 gapDetected 触发重建，
+                // 无限增长由 noteImuWindowPressure 的硬上限兜住。
                 outcome.kind = FrameOutcome::Kind::KEYFRAME_SKIPPED;
                 return outcome;
 
@@ -668,15 +775,39 @@ namespace myslam::vio
             if (lastState_)
             {
                 initialHint_ = *lastState_;
+                // 位姿图修正过的历史位姿才是「这一段现在所在的位置」。
+                // 用未修正的 lastState_ 会让新段接着旧漂移走，写进同一张
+                // 地图的位姿图后，新旧节点在段边界相差一个累计漂移。
+                if (poseGraph_ && hasLastKeyframe_)
+                {
+                    for (const domain::PoseGraphNode &node : poseGraph_->nodes())
+                    {
+                        if (node.map == mapInfo_.activeMap && node.id == lastKeyframeId_)
+                        {
+                            initialHint_->pose = node.pose;
+                            break;
+                        }
+                    }
+                }
             }
 
-            if (action == domain::RecoveryAction::RESET_ESTIMATOR && factory_ && lastState_)
+            if (action == domain::RecoveryAction::RESET_ESTIMATOR)
             {
-                if (tryRebuildEstimatorInPlace())
+                if (factory_ && lastState_)
                 {
-                    return;
+                    if (tryRebuildEstimatorInPlace())
+                    {
+                        return;
+                    }
+                    mylog::warn("[流水线] 估计器局部重建失败，退回完整重置");
                 }
-                mylog::warn("[流水线] 估计器局部重建失败，退回完整重置");
+                else
+                {
+                    // 缺工厂或没有当前状态时无法就地重建。语义上这是「坐标系
+                    // 连续性的承诺被放弃」，不能无声发生：完整重置会换地图世代。
+                    mylog::warn("[流水线] 估计器请求就地重建，但{}；退回完整重置（坐标系将更换）",
+                                factory_ ? "当前状态为空" : "未提供估计器工厂");
+                }
             }
 
             initializer_.resetSamples();
@@ -691,10 +822,13 @@ namespace myslam::vio
                 dynamicInitializer_->reset();
             }
             lastKeyframeObservations_.clear();
+            lastStateObservations_.clear();
             lastKeyframeTimestamp_ = -1.0;
+            baselineTimestamp_ = -1.0;
+            hasLastKeyframe_ = false;
             lastState_.reset();
             tracking_ = false;
-            initDeadline_ = -1.0;
+            initDeadline_.reset();
             consecutiveLocalRebuilds_ = 0;
             ++resets_;
 
@@ -706,7 +840,7 @@ namespace myslam::vio
             visualOutageWarned_ = false;
             graceWarned_ = false;
             keyframesSinceOptimize_ = 0;
-            lostSince_ = -1.0;
+            lostSince_.reset();
 
             if (!factory_)
             {
@@ -790,7 +924,7 @@ namespace myslam::vio
 
         [[nodiscard]] std::size_t resets() const noexcept { return resets_; }
         [[nodiscard]] std::size_t imuSamplesSinceLastKeyframe() const noexcept { return imuWindow_.size(); }
-        [[nodiscard]] bool hasLastKeyframe() const noexcept { return lastKeyframeTimestamp_ >= 0.0; }
+        [[nodiscard]] bool hasLastKeyframe() const noexcept { return hasLastKeyframe_; }
 
         /// 观测模型：编排层构造前端时必须使用同一个实例
         [[nodiscard]] std::shared_ptr<const domain::ICameraModel> observationModel() const noexcept { return model_; }
@@ -867,6 +1001,30 @@ namespace myslam::vio
     private:
         /// 就地重建的连续上限：超过即放弃坐标系连续性
         static constexpr std::size_t kMaxConsecutiveLocalRebuilds = 3;
+
+        /**
+         * @brief 把一个成功关键帧喂给位置识别器
+         *
+         * 端口的存在必须对应「有人往里写」。此前全仓没有任何
+         * @c IPlaceRecognizer::index 调用点，于是 @c RELOCALIZE 放行后
+         * query() 必然返回空——分支可达，功能恒不可用。
+         *
+         * 传的是去掉图像视图的浅拷贝：@c ImageView 指向调用方的像素内存，
+         * 索引会长期保存关键帧，原样存下就是一个悬空指针。
+         */
+        void indexKeyframe(const domain::Keyframe &keyframe)
+        {
+            if (!placeRecognizer_)
+            {
+                return;
+            }
+            domain::Keyframe indexable = keyframe;
+            indexable.image = {};
+            if (!placeRecognizer_->index(mapInfo_.activeMap, indexable))
+            {
+                mylog::debug("[流水线] 位置识别器拒绝索引 KF #{}（map {}）", keyframe.id, mapInfo_.activeMap);
+            }
+        }
 
         /**
          * @brief 把一个成功关键帧登记为位姿图节点
@@ -977,6 +1135,16 @@ namespace myslam::vio
                     mylog::warn("[流水线] 估计器请求重定位，但未注入位置识别器；保持坐标系继续追踪");
                     return domain::RecoveryAction::NONE;
                 }
+                // 「对象非空」不等于「可用」：端口是空的、或索引里一帧都没
+                // 喂进去时，query() 必然返回空，放行 RELOCALIZE 等于承诺一个
+                // 永远失败的动作。这里用 indexedKeyframes() 把「未就绪」显式
+                // 表达出来，而不是让它在候选为空时静默落空。
+                if (placeRecognizer_->indexedKeyframes() == 0)
+                {
+                    mylog::warn("[流水线] 估计器请求重定位，但位置识别器索引为空（未喂入关键帧）；"
+                                "保持坐标系继续追踪");
+                    return domain::RecoveryAction::NONE;
+                }
                 return requested;
             }
 
@@ -1000,7 +1168,7 @@ namespace myslam::vio
                 // 告警只打一次：视觉中断会持续几十帧，每帧一条会让日志被同一条
                 // 信息填满，真正的新事件反而看不见。编排层在失败路径上还会再打
                 // 一条 error，所以这里的重复只会放大噪音。
-                lostSince_ = -1.0;
+                lostSince_.reset();
                 graceWarned_ = false;
                 if (!visualOutageWarned_)
                 {
@@ -1015,12 +1183,12 @@ namespace myslam::vio
 
             if (config_.map.lostGraceSeconds > 0.0)
             {
-                if (lostSince_ < 0.0)
+                if (!lostSince_.has_value())
                 {
                     lostSince_ = timestamp;
                     graceWarned_ = false;
                 }
-                const double lost = timestamp - lostSince_;
+                const double lost = timestamp - *lostSince_;
                 if (lost < config_.map.lostGraceSeconds)
                 {
                     // 同样只告警一次：宽限期内可能连续失败几十帧，逐帧告警会
@@ -1038,7 +1206,7 @@ namespace myslam::vio
 
             graceWarned_ = false;
 
-            lostSince_ = -1.0;
+            lostSince_.reset();
             return requested;
         }
 
@@ -1121,6 +1289,23 @@ namespace myslam::vio
                 }
                 imuWindowOverdue_ = true;
             }
+            // 硬上限：相机长时间无帧或持续失败时，仅置标志不足以限内存。
+            // 超过两倍时限就丢弃前缀并明确计数——此时积分区间已经不可能与
+            // 任何关键帧对齐，继续保留只会无界增长。
+            if (span > 2.0 * keepSeconds)
+            {
+                const auto keepFrom = std::upper_bound(
+                    imuWindow_.begin(), imuWindow_.end(), imuWindow_.back().sample.timestamp - keepSeconds,
+                    [](double limit, const domain::ImuSlice &slice) { return limit < slice.sample.timestamp; });
+                const std::size_t dropped = static_cast<std::size_t>(std::distance(imuWindow_.begin(), keepFrom));
+                if (dropped > 0)
+                {
+                    imuWindow_.erase(imuWindow_.begin(), keepFrom);
+                    ++imuWindowDrops_;
+                    mylog::warn("[流水线] IMU 窗口 {:.2f}s 超过硬上限，丢弃最旧 {} 条切片（累计 {} 次）", span, dropped,
+                                imuWindowDrops_);
+                }
+            }
         }
 
         void clearImuWindow()
@@ -1163,7 +1348,14 @@ namespace myslam::vio
                 domain::Keyframe anchor;
                 anchor.id = lastKeyframeId_;
                 anchor.timestamp = lastState_->timestamp;
-                anchor.observations = lastKeyframeObservations_;
+                // 必须用与 lastState_ **同一帧**的观测。
+                //
+                // lastKeyframeObservations_ 在「空观测关键帧」时会被刻意保留
+                // 更早一帧（给关键帧决策器用），而 lastState_ 是最新成功帧。
+                // 拿它们凑成一对，新估计器会用错配的（位姿时刻，观测）做
+                // 三角化基线，路标横向误差随之偏掉。
+                anchor.observations =
+                    lastStateObservations_.empty() ? lastKeyframeObservations_ : lastStateObservations_;
                 if (!bundle->estimator->initialize(anchor, *lastState_))
                 {
                     return false;
@@ -1236,8 +1428,8 @@ namespace myslam::vio
         bool hasNodeInCurrentMap_{false};
         /// 自上次位姿图优化以来的关键帧数
         std::size_t keyframesSinceOptimize_{0};
-        /// 连续丢失的起始时刻；< 0 表示未在丢失中
-        double lostSince_{-1.0};
+        /// 是否已有过成功关键帧（显式标志，不能用时间戳数值当哨兵）
+        bool hasLastKeyframe_{false};
         /// 初始化窗口内缓存的观测帧（只存观测，图像视图会失效）
         std::vector<domain::Keyframe> initFrames_;
         /// 初始化窗口内的 IMU 切片
@@ -1260,6 +1452,11 @@ namespace myslam::vio
         /// 后退化为完整重置：坐标系不得不作废，但内存与算力被封顶。
         std::size_t consecutiveLocalRebuilds_{0};
         std::vector<domain::Observation> lastKeyframeObservations_;
+        /// 与 @c lastState_ **同一帧**的观测
+        ///
+        /// 就地重建时用它当锚点基线；@c lastKeyframeObservations_ 在空观测
+        /// 关键帧时会被刻意保留更早一帧，两者在那种情况下不是一回事。
+        std::vector<domain::Observation> lastStateObservations_;
         /// 位姿图专用的「上一个关键帧观测」：无条件跟随每一帧更新
         ///
         /// 与 @c lastKeyframeObservations_ 分开是必需的：后者在空观测关键帧时
@@ -1271,14 +1468,30 @@ namespace myslam::vio
         /// 已进入丢失宽限并告警过（限流用）
         bool graceWarned_{false};
         double lastKeyframeTimestamp_{-1.0};
+        /// 最后一帧相机时间戳（不论是否关键帧），用于单调性校验
+        double lastFrameTimestamp_{-1.0};
+        bool hasLastFrameTimestamp_{false};
+        /// 关键帧决策器用的基线时刻
+        ///
+        /// 与 @c lastKeyframeTimestamp_ 分开：后者无条件跟随本帧，而
+        /// @c lastKeyframeObservations_ 在空观测关键帧时可能保留更早一帧。
+        /// 拿无条件更新的时刻配旧观测，@c dt 与视差会量不同的基线。
+        double baselineTimestamp_{-1.0};
         domain::KeyframeId lastKeyframeId_{0};
         std::optional<domain::KinematicState> lastState_;
 
         /// 重建后的起点：只对「下一次初始化」生效，初始化成功后清空
         std::optional<domain::KinematicState> initialHint_;
-        double initDeadline_{-1.0};
+        /// 显式截止时刻（不能用负值当哨兵：相对时间戳从 0 开始/可为负是合法值）
+        std::optional<double> initDeadline_;
+        /// 丢失宽限的起点（同上，用 optional 而不是负值哨兵）
+        std::optional<double> lostSince_;
         bool tracking_{false};
         std::size_t resets_{0};
+        /// IMU 窗口超过硬上限而丢弃前缀的累计次数（诊断）
+        std::size_t imuWindowDrops_{0};
+        /// 相机时间戳非单调而被拒收的帧数（诊断）
+        std::size_t nonMonotonicFrames_{0};
         std::string error_;
     };
 

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <numbers>
 #include <string>
 #include <unistd.h>
 
@@ -1189,11 +1190,22 @@ vio = { fx = 500.0 }
         {
             myslam::config::ProjectConfig config;
             expectTrue(succeeded(loadFrom(path, config)), "加载 tum_vi.lua");
-            expectTrue(!config.intrinsics.isMei(), "TUM 配置使用针孔模型");
-            expectTrue(config.vio.camera.bodyPSensor.orientation.toRotationMatrix().isApprox(
-                           Eigen::Matrix3d::Identity(), 1e-12),
-                       "TUM 外参旋转为单位阵");
-            expectTrue(config.vio.camera.bodyPSensor.position.norm() < 1e-12, "TUM 外参平移为零");
+            expectTrue(!config.intrinsics.isMei(), "TUM VI 配置使用针孔模型（equidistant 尚未实现）");
+
+            // TUM VI cam0 的 T_cam_imu **不是**单位阵：相机相对 IMU 有真实安装偏差
+            // （绕机体系竖轴约 87.9° 的旋转，加 4.7 / -4.7 / -6.8 cm 平移），
+            // 按官方 dso/camchain.yaml 校对。
+            const auto &camInBody = config.vio.camera.bodyPSensor;
+            expectNear(camInBody.position.x(), 0.047279882249144, "TUM VI 外参平移 x");
+            expectNear(camInBody.position.y(), -0.047443232143367, "TUM VI 外参平移 y");
+            expectNear(camInBody.position.z(), -0.068199960506630, "TUM VI 外参平移 z");
+            expectNear(camInBody.orientation.w(), -0.007688510750625, "TUM VI 外参四元数 w");
+            expectNear(camInBody.orientation.x(), -0.013355443369657, "TUM VI 外参四元数 x");
+            expectNear(camInBody.orientation.y(), -0.694796521648944, "TUM VI 外参四元数 y");
+            expectNear(camInBody.orientation.z(), 0.719041245297768, "TUM VI 外参四元数 z");
+            expectNear(config.intrinsics.fx, 190.97847715128717, "TUM VI cam0 焦距 fx");
+            expectTrue(config.intrinsics.imageWidth == 512 && config.intrinsics.imageHeight == 512,
+                       "TUM VI cam0 分辨率为 512x512");
         }
 
         if (const auto path = findShippedConfig("config/config.lua"); !path.empty())
@@ -1253,9 +1265,130 @@ vio = { fx = 500.0 }
             expectTrue(again.has_value() && (*again - *uv).norm() < 1e-3, "MEI 广角往返保持亚像素");
         }
 
-        // 虚拟针孔是收窄后的视场，焦距必须小于 MEI 投影焦距。
+        // 两个模型的「每弧度像素」各有解析式，直接钉住它们，而不是比较大小：
+        //   - MEI：近轴雅可比 dm/dθ = 1/(1+ξ)，故 f/(1+ξ)；
+        //   - 虚拟针孔：f · pinholeScale。
+        // 旧测试用「虚拟针孔焦距 < MEI 焦距」的数值比较，实际上把 MEI 的
+        // 投影焦距当成了每弧度像素，方向依赖具体标定值，语义与标题相反。
         const auto virtualPinhole = myslam::domain::makeVirtualPinholeModel(intrinsics);
-        expectTrue(virtualPinhole->focalLengthPx() < mei->focalLengthPx(), "真实鱼眼下虚拟针孔焦距窄于 MEI 投影焦距");
+        const double expectedMei = 0.5 * (intrinsics.fx + intrinsics.fy) / (1.0 + intrinsics.xi);
+        expectTrue(std::abs(mei->focalLengthPx() - expectedMei) < 1e-6, "MEI 的每弧度像素是 f/(1+xi)");
+        const double expectedVirtual = 0.5 * (intrinsics.pinholeFx() + intrinsics.pinholeFy());
+        expectTrue(std::abs(virtualPinhole->focalLengthPx() - expectedVirtual) < 1e-6,
+                   "虚拟针孔的每弧度像素是 f·pinholeScale");
+        expectTrue(expectedVirtual < 0.5 * (intrinsics.fx + intrinsics.fy),
+                   "虚拟针孔确实收窄了视场（每弧度像素小于原始投影焦距）");
+    }
+
+    /**
+     * @brief equidistant（Kannala-Brandt）模型的几何性质
+     *
+     * TUM VI / EuRoC 的 camchain.yaml 用的就是这套参数：phi_d = phi(1 + k1 phi^2
+     * + ... + k4 phi^8)。与 MEI 同属鱼眼类（超过 180° 视场），但参数族不同。
+     * 这里用一份真实标定钉住三件事：光轴上落在主点、投影半径符合公式、
+     * 往返自洽；再用同一批像素对比针孔解释，证明两者确实不同。
+     */
+    void checkEquidistantModel()
+    {
+        myslam::camera::CameraIntrinsics intrinsics;
+        intrinsics.model = myslam::camera::CameraModel::EQUIDISTANT;
+        intrinsics.fx = 190.97847715128717;
+        intrinsics.fy = 190.9733070521226;
+        intrinsics.cx = 254.93170605935475;
+        intrinsics.cy = 256.8974428996504;
+        intrinsics.k1 = 0.0034823894022493434;
+        intrinsics.k2 = 0.0007150348452162257;
+        intrinsics.k3 = -0.0020532361418706202;
+        intrinsics.k4 = 0.00020293673591811182;
+        intrinsics.imageWidth = 512;
+        intrinsics.imageHeight = 512;
+
+        expectTrue(intrinsics.isEquidistant(), "模型标记为 equidistant");
+        expectTrue(intrinsics.isFisheye(), "equidistant 归类为鱼眼类");
+
+        const auto model = myslam::domain::makeCameraModel(intrinsics);
+        expectTrue(model->name() == "equidistant", "工厂按内参构造 equidistant 模型");
+
+        const double cx = intrinsics.cx;
+        const double cy = intrinsics.cy;
+        const double fx = intrinsics.fx;
+
+        // 光轴上：入射角为 0，theta_d = 0，投影落在主点。
+        const auto onAxis = model->project(myslam::domain::Vec3(0.0, 0.0, 1.0));
+        expectTrue(onAxis.has_value(), "equidistant 投影光轴点");
+        if (onAxis)
+        {
+            expectNear(onAxis->x(), cx, "光轴投影 x 落在主点");
+            expectNear(onAxis->y(), cy, "光轴投影 y 落在主点");
+        }
+
+        // 像素半径 = f * theta_d(theta)，逐角验证。
+        const double k1 = intrinsics.k1;
+        const double k2 = intrinsics.k2;
+        const double k3 = intrinsics.k3;
+        const double k4 = intrinsics.k4;
+        for (const double degrees : {10.0, 45.0, 90.0})
+        {
+            const double theta = degrees * std::numbers::pi / 180.0;
+            const double t2 = theta * theta;
+            const double expected =
+                fx * theta * (1.0 + k1 * t2 + k2 * t2 * t2 + k3 * t2 * t2 * t2 + k4 * t2 * t2 * t2 * t2);
+            const auto uv = model->project(myslam::domain::Vec3(std::sin(theta), 0.0, std::cos(theta)));
+            expectTrue(uv.has_value(), "equidistant 投影中轴点");
+            if (uv)
+            {
+                expectNear(std::hypot(uv->x() - cx, uv->y() - cy), expected, "像素半径符合 theta 多项式");
+            }
+        }
+
+        // 超过 90° 入射仍可投影，且往返自洽——这是针孔做不到的。
+        const double wide = 110.0 * std::numbers::pi / 180.0;
+        const myslam::domain::Vec3 widePoint(std::sin(wide), 0.0, std::cos(wide));
+        const auto wideUv = model->project(widePoint);
+        expectTrue(wideUv.has_value(), "equidistant 投影超过 90° 入射点");
+        if (wideUv)
+        {
+            const auto ray = model->unproject(*wideUv);
+            expectTrue(ray.has_value(), "equidistant 反投影超过 90° 像素");
+            if (ray)
+            {
+                const double recovered = std::atan2(std::hypot(ray->x(), ray->y()), ray->z());
+                expectTrue(std::abs(recovered - wide) < 1e-6, "反解入射角与输入一致");
+            }
+        }
+
+        // 亚像素往返：覆盖整个画幅（含四角）。
+        double worst = 0.0;
+        for (int u = 0; u <= 512; u += 64)
+        {
+            for (int v = 0; v <= 512; v += 64)
+            {
+                const myslam::domain::Vec2 pixel(static_cast<double>(u), static_cast<double>(v));
+                const auto ray = model->unproject(pixel);
+                const auto again = ray ? model->project(*ray) : std::nullopt;
+                if (again)
+                {
+                    worst = std::max(worst, (*again - pixel).norm());
+                }
+                else
+                {
+                    expectTrue(false, "equidistant 画幅内往返成功");
+                }
+            }
+        }
+        expectTrue(worst < 1e-6, "equidistant 全画幅往返误差小于 1e-6 像素");
+
+        // 同一批像素，针孔解释与 equidistant 解释相差极大：
+        // 角点处 r/f ≈ 1.90 > pi/2，针孔根本表达不了。
+        expectTrue(std::hypot(512.0 - cx, 512.0 - cy) / fx > std::numbers::pi / 2.0,
+                   "画幅角点 r/f 超过 pi/2（针孔无法表达）");
+
+        // 它不实现 IPinholeCalibration：只认 Cal3_S2 的后端必须叠虚拟针孔。
+        const auto *asPinhole = dynamic_cast<const myslam::domain::IPinholeCalibration *>(model.get());
+        expectTrue(asPinhole == nullptr, "equidistant 不提供针孔标定能力");
+        const auto virtualPinhole = myslam::domain::makeVirtualPinholeModel(intrinsics);
+        expectTrue(dynamic_cast<const myslam::domain::IPinholeCalibration *>(virtualPinhole.get()) != nullptr,
+                   "虚拟针孔提供针孔标定能力");
     }
 
     /**
@@ -1362,6 +1495,7 @@ int main()
     checkShippedConfigIsSilent();
     checkShippedDatasetSemantics();
     checkShippedFisheyeGeometry();
+    checkEquidistantModel();
     checkLoggingFlagRequiresSection();
     checkInitTimeout();
     checkEstimatorSelection();

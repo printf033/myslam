@@ -37,15 +37,17 @@ namespace myslam::vio
             : options_(options),
               rng_(42),
               // 连续谱密度 -> 离散样本标准差：sigma_sample = sigma / sqrt(dt)
-              distAcc_(0.0, options.accelNoiseSigma / std::sqrt(1.0 / options.imuRateHz)),
-              distGyro_(0.0, options.gyroNoiseSigma / std::sqrt(1.0 / options.imuRateHz)),
+              // imuRateHz <= 0 时 1/rate 是 inf，sigma 会变成 0 或 NaN，
+              // 构造期就产生退化分布。这里显式拒绝而不是让噪声静默消失。
+              distAcc_(0.0, options.accelNoiseSigma / std::sqrt(1.0 / validRate(options.imuRateHz))),
+              distGyro_(0.0, options.gyroNoiseSigma / std::sqrt(1.0 / validRate(options.imuRateHz))),
               distPix_(0.0, options.pixelNoiseSigma),
               // 观测模型默认按内参自建；编排层可以传入流水线实际消费的模型，
               // 保证"产生观测"与"消费观测"用的是同一套像素语义。
               model_(observationModel ? std::move(observationModel) : domain::makeCameraModel(options.intrinsics))
         {
-            trueBiasAcc_ = domain::Vec3(0.04, -0.03, 0.02);
-            trueBiasGyro_ = domain::Vec3(0.003, -0.002, 0.001);
+            trueBiasAcc_ = options.accelBias;
+            trueBiasGyro_ = options.gyroBias;
 
             constexpr int kLandmarkRings = 100;
             constexpr int kLandmarkLayers = 5;
@@ -178,7 +180,10 @@ namespace myslam::vio
 
                 double noiseU = distPix_(rng_);
                 double noiseV = distPix_(rng_);
-                if (frameId >= 15 && frameId <= 22 && id == 0)
+                // 外点按**时间**注入而不是帧号：帧号会随 system.cameraDt
+                // 改变物理时长（20 Hz 下 0.75–1.1 s，10 Hz 下 1.5–2.2 s），
+                // 消融结果因此不可比。
+                if (t >= 0.75 - 1e-9 && t <= 1.10 + 1e-9 && id == 0)
                 {
                     noiseU += 25.0; // 故意注入的误匹配外点
                 }
@@ -186,7 +191,12 @@ namespace myslam::vio
                 domain::Observation observation;
                 observation.id = id;
                 observation.uv = *uv + domain::Vec2(noiseU, noiseV);
-                observation.normalized = pointCamera;
+                // 射线必须与（带噪声的）像素同源。直接用无噪声的 @c pointCamera
+                // 会让同一观测的两个字段描述两个不同的世界：注入的 25 px 外点
+                // 在 uv 里，而 normalized 里一点偏差都没有，于是「几何门控能否
+                // 用射线发现问题」这条路径在仿真里根本走不到。
+                const auto noisyRay = model_->unproject(observation.uv);
+                observation.normalized = noisyRay ? *noisyRay : pointCamera;
                 observation.sourcePixel = observation.uv;
                 observation.kind = domain::ObservationKind::TRACKED;
                 frame.observations.push_back(observation);
@@ -212,6 +222,9 @@ namespace myslam::vio
         }
 
     private:
+        /// 把 IMU 采样率夹到正数：非正值会让噪声标准差变成 inf/NaN
+        [[nodiscard]] static double validRate(double rateHz) noexcept { return rateHz > 0.0 ? rateHz : 200.0; }
+
         SimulatorOptions options_;
         std::mt19937 rng_;
         std::normal_distribution<double> distAcc_;

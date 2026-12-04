@@ -23,8 +23,10 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -103,20 +105,43 @@ namespace myslam::domain
 
         [[nodiscard]] static Pose identity() noexcept { return {}; }
 
-        [[nodiscard]] Mat3 rotation() const noexcept { return orientation.toRotationMatrix(); }
+        /**
+         * @brief 单位化后的姿态四元数
+         *
+         * @c orientation 在优化器之外不会反复归一化（见类文档），而
+         * @c Pose::operator* 与传播器的逐帧右乘都会让它的模长缓慢漂移。
+         * 此时 @c conjugate() 就不再等于逆（正确式是共轭除以模长平方），
+         * @c toRotationMatrix() 也不再正交——三处都会静默劣化。
+         * 所有导出旋转的接口都先过这里，把「本类型表示刚体旋转」这条
+         * 语义变成机制，而不是靠调用方记得归一化。
+         */
+        [[nodiscard]] Eigen::Quaterniond unitOrientation() const noexcept
+        {
+            const double squaredNorm = orientation.squaredNorm();
+            if (!(squaredNorm > 1e-24) || !std::isfinite(squaredNorm))
+            {
+                return Eigen::Quaterniond::Identity();
+            }
+            const double scale = 1.0 / std::sqrt(squaredNorm);
+            return Eigen::Quaterniond(orientation.w() * scale, orientation.x() * scale, orientation.y() * scale,
+                                      orientation.z() * scale);
+        }
+
+        [[nodiscard]] Mat3 rotation() const noexcept { return unitOrientation().toRotationMatrix(); }
 
         /// 变换一个点：R * p + t
-        [[nodiscard]] Vec3 operator*(const Vec3 &point) const noexcept { return orientation * point + position; }
+        [[nodiscard]] Vec3 operator*(const Vec3 &point) const noexcept { return unitOrientation() * point + position; }
 
         /// 复合：this * rhs（先 rhs 后 this）
         [[nodiscard]] Pose operator*(const Pose &rhs) const noexcept
         {
-            return Pose{orientation * rhs.orientation, orientation * rhs.position + position};
+            const Eigen::Quaterniond lhsUnit = unitOrientation();
+            return Pose{lhsUnit * rhs.unitOrientation(), lhsUnit * rhs.position + position};
         }
 
         [[nodiscard]] Pose inverse() const noexcept
         {
-            const Eigen::Quaterniond inv = orientation.conjugate();
+            const Eigen::Quaterniond inv = unitOrientation().conjugate();
             return Pose{inv, -(inv * position)};
         }
 
@@ -124,7 +149,10 @@ namespace myslam::domain
         [[nodiscard]] Vec3 transformTo(const Vec3 &point) const noexcept { return inverse() * point; }
 
         /// 只反向旋转一个向量（不含平移）
-        [[nodiscard]] Vec3 unrotate(const Vec3 &vector) const noexcept { return orientation.conjugate() * vector; }
+        [[nodiscard]] Vec3 unrotate(const Vec3 &vector) const noexcept
+        {
+            return unitOrientation().conjugate() * vector;
+        }
     };
 
     /**
@@ -171,6 +199,18 @@ namespace myslam::domain
     {
         ImuSample sample{};
         double dt{0.0};
+        /**
+         * @brief 本切片实际覆盖区间的**起点** (s)
+         *
+         * 跨相机时刻被切分时，同一条样本会被消费两次：第一段的起点是样本时刻，
+         * 第二段（留给下一帧的残余）起点是上一帧的截断点，而非样本时刻。
+         * 终点必须用 @c from + dt 计算；用 @c sample.timestamp + dt 会让第二段
+         * 的时间戳倒退（见 propagator）。
+         *
+         * 默认值为 NaN，表示「调用方未指定」：未被切分的切片由消费方退回
+         * @c sample.timestamp，行为与旧版一致；时间同步器必须显式给出真实起点。
+         */
+        double from{std::numeric_limits<double>::quiet_NaN()};
     };
 
     /**
@@ -332,6 +372,19 @@ namespace myslam::domain
         const Mat3 block = covariance->block<3, 3>(3, 3);
         return block;
     }
+
+    /**
+     * @brief 一条数据集真值位姿（时间已相对化）
+     *
+     * 放在 domain 层是因为它穿过 sensor（各数据集读取器）、app（ATE 评估）与
+     * viz（观察者叠加真值轨迹）三处，任何一个具体序列格式都不该被这几层依赖。
+     */
+    struct GroundTruthPose
+    {
+        double timestamp{0.0};                                          ///< 相对秒
+        Vec3 position = Vec3::Zero();                                   ///< 平移 (m)
+        Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()}; ///< 姿态
+    };
 
     /**
      * @brief 仿真真值（只有带解析真值的来源才提供）

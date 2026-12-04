@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -185,10 +186,16 @@ namespace myslam::dataset
                 {
                     continue;
                 }
-                // 与 IMU CSV 不同，时间戳是序列的时间基准，坏行不能静默跳过
+                // 与 IMU CSV 不同，时间戳是序列的时间基准，坏行不能静默跳过。
+                // 必须先 trim：CRLF 文件的每行末尾带 '\r'，不裁掉会让
+                // from_chars 停在 '\r' 上，整个文件被误判为「格式错误」。
+                const std::string_view trimmed = trim(line);
+                if (trimmed.empty())
+                {
+                    continue;
+                }
                 std::int64_t value = 0;
-                const auto [parsed, ec] = std::from_chars(line.data(), line.data() + line.size(), value);
-                if (ec != std::errc{} || parsed != line.data() + line.size())
+                if (!parseInt64(trimmed, value))
                 {
                     const std::string message = std::format("时间戳格式错误: '{}'", line);
                     mylog::error("{}", message);
@@ -223,23 +230,55 @@ namespace myslam::dataset
             }
             imu_.reserve(200000);
             imuNs_.reserve(200000);
-            while (std::getline(in, line))
+            // 上面读掉的那一行未必是表头：无表头文件会让它成为第一条样本。
+            // 判定依据是「首字段能否解析为整数」，而不是「是否含字母」——
+            // 科学计数法的数据行（1.5e-3）同样含字母，用后者会把第一条样本
+            // 误当表头丢掉。
+            const std::size_t firstComma = line.find(',');
+            const std::string_view firstField =
+                trim(std::string_view(line).substr(0, firstComma == std::string::npos ? line.size() : firstComma));
+            std::int64_t probeStamp = 0;
+            const bool hasHeaderLine = !parseInt64(firstField, probeStamp);
+            bool pendingFirstLine = !hasHeaderLine;
+            std::size_t badRows = 0;
+            while (true)
             {
+                if (!pendingFirstLine && !std::getline(in, line))
+                {
+                    break;
+                }
+                pendingFirstLine = false;
                 if (line.empty())
                 {
                     continue;
                 }
                 // 列: timestamp, qx, qy, qz, qw, wx, wy, wz, ax, ay, az
-                double fields[11] = {};
-                if (!parseCsv(line, fields, 11))
+                std::string_view view(line);
+                const std::size_t comma = view.find(',');
+                std::int64_t stamp = 0;
+                // 时间戳必须直接从文本解析成 int64：先落 double 再转换时，
+                // 1.68e18 的 ulp 是 256 ns，精度在「int64 域相减」之前就丢了，
+                // 文件头承诺的亚微秒精度因此落空。
+                if (comma == std::string_view::npos || !parseInt64(trim(view.substr(0, comma)), stamp))
                 {
+                    ++badRows;
+                    continue;
+                }
+                double fields[11] = {};
+                if (!parseCsv(view.substr(comma + 1), fields + 1, 10))
+                {
+                    ++badRows;
                     continue; // 跳过坏行，避免单行异常中断整段序列
                 }
-                imuNs_.push_back(static_cast<std::int64_t>(fields[0]));
+                imuNs_.push_back(stamp);
                 ImuRecord record;
                 record.gyro = domain::Vec3(fields[5], fields[6], fields[7]);
                 record.accel = domain::Vec3(fields[8], fields[9], fields[10]);
                 imu_.push_back(record);
+            }
+            if (badRows > 0)
+            {
+                mylog::warn("[SubT] IMU 文件有 {} 行无法解析（已跳过，共 {} 行有效）", badRows, imu_.size());
             }
             if (imu_.empty())
             {
@@ -247,7 +286,61 @@ namespace myslam::dataset
                 mylog::error("{}", message);
                 return std::unexpected(DatasetError{message});
             }
+            if (const auto problem = validateImuMagnitudes(); problem.has_value())
+            {
+                const std::string message = std::format("{}: {}", *problem, imuCsv_.string());
+                mylog::error("{}", message);
+                return std::unexpected(DatasetError{message});
+            }
             return {};
+        }
+
+        /// 去掉首尾空白（CRLF 文件的每行末字段会带 '\r'）
+        [[nodiscard]] static std::string_view trim(std::string_view text)
+        {
+            while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r'))
+            {
+                text.remove_prefix(1);
+            }
+            while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r'))
+            {
+                text.remove_suffix(1);
+            }
+            return text;
+        }
+
+        /// 整数需要直接解析：纳秒时间戳转 double 会丢掉亚微秒精度
+        [[nodiscard]] static bool parseInt64(std::string_view text, std::int64_t &out)
+        {
+            if (text.empty())
+            {
+                return false;
+            }
+            const auto [parsed, ec] = std::from_chars(text.data(), text.data() + text.size(), out);
+            return ec == std::errc{} && parsed == text.data() + text.size();
+        }
+
+        /// `|accel|` 中位数必须接近重力：这是「列序或单位读错」的唯一通用证据
+        [[nodiscard]] std::optional<std::string> validateImuMagnitudes() const
+        {
+            std::vector<double> norms;
+            norms.reserve(imu_.size());
+            for (const auto &record : imu_)
+            {
+                norms.push_back(record.accel.norm());
+            }
+            if (norms.empty())
+            {
+                return std::string("IMU 为空");
+            }
+            const auto mid = norms.begin() + static_cast<std::ptrdiff_t>(norms.size() / 2);
+            std::nth_element(norms.begin(), mid, norms.end());
+            const double median = *mid;
+            if (!(median > 5.0 && median < 15.0))
+            {
+                return std::format("IMU 加速度中位模长 {:.3f} m/s^2 不在 [5, 15]：列序或单位可能不对", median);
+            }
+            return std::nullopt;
         }
 
         /**
@@ -272,6 +365,17 @@ namespace myslam::dataset
                 const std::size_t length = (end == std::string_view::npos ? line.size() : end) - begin;
                 const char *first = line.data() + begin;
                 const char *last = first + length;
+
+                // 字段级 trim：CRLF 文件的每个行末字段都带 '\r'，
+                // from_chars 会停在它上面导致整行解析失败。
+                while (first < last && (*first == ' ' || *first == '\t' || *first == '\r'))
+                {
+                    ++first;
+                }
+                while (last > first && (*(last - 1) == ' ' || *(last - 1) == '\t' || *(last - 1) == '\r'))
+                {
+                    --last;
+                }
 
                 double value = 0.0;
                 const auto [parsed, ec] = std::from_chars(first, last, value);

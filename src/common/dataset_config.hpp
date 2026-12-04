@@ -124,6 +124,62 @@ namespace myslam::dataset
         /// 播放倍速：0 = 不限速（离线全速，约 100+ 帧/秒）；
         /// 1 = 按相机时间戳实时播放；2 = 两倍速。仅作用于实时窗口。
         double playbackRate{0.0};
+        /// 是否在画布右侧打开可交互的三维点云视图。
+        /// 与 showUndistorted 独立：两者都开时，中间是图像对照、右侧是 3D。
+        /// 3D 面板是纯软件渲染（viz/cloud_view.hpp），不引入 OpenGL/imgui 依赖。
+        bool show3d{true};
+        /// 3D 面板宽度（像素）。高度跟随图像区，不单独配置。
+        int view3dWidth{520};
+        /**
+         * @brief 稠密深度图目录（`mast3r_depth.py` 的输出）；空则关闭该面板
+         *
+         * myslam 本身只产生稀疏路标，深度图来自离线跑的 MASt3R。这里只做
+         * 显示：深度图从不回灌估计器，缺失或过期都不影响任何位姿。
+         */
+        std::filesystem::path denseDepthPath{};
+        /// 深度面板宽度（像素）。高度跟随 3D 面板。
+        int viewDepthWidth{260};
+        /// 深度图与当前帧的最大时间差（秒）；超过则显示 "stale" 而不是旧图
+        double denseDepthMaxAge{2.0};
+        /**
+         * @brief 是否把 MASt3R 深度反投影成点云叠进 3D 面板
+         *
+         * 反投影需要相机-IMU 外参，所以只有调用方传了 @c PipelineConfig 时才生效。
+         * 尺度由「同一像素处 VIO 路标深度 / MASt3R 深度」的中位数在线估计。
+         */
+        bool showDensePointsInCloud{true};
+        /// 反投影时每隔多少像素取一个样本（1 = 全分辨率，太密；4 = 1/16 点数）
+        int densePointStep{4};
+        /// 尺度估计所需的最少路标样本数；不足则不画
+        int denseScaleMinSamples{15};
+        /// 尺度低通系数（0 = 不更新，1 = 完全采用当帧估计）
+        double denseScaleSmoothing{0.3};
+        /**
+         * @brief 稠密点云是否累积（true）还是只显示当前帧（false）
+         *
+         * 累积时用体素去重：相邻帧的深度图有大量重叠，不去重会让同一点被
+         * 反复插入几十次，内存涨得比画面上多出来的信息快得多。
+         */
+        bool denseAccumulate{true};
+        /**
+         * @brief 体素边长（米）
+         *
+         * 这个参数决定"同一块表面允许多少个点"。取太小会让 MASt3R 的
+         * 逐帧噪声全部保留下来：同一面墙在不同帧被投到相差几厘米的位置，
+         * 累积起来就是一层毛刺，看起来像几何崩了，其实是噪声没被合并。
+         * 0.08 m 在室内场景下既保留了形状，又把噪声压住了。
+         */
+        double denseVoxelSize{0.15};
+        /// 累积点数上限，超过后停止插入（不影响已有内容的显示）
+        int denseMaxPoints{120000};
+        /**
+         * @brief 尺度变化超过该比例时清空重建
+         *
+         * 尺度是逐帧估计的，漂移意味着同一物理点在不同时刻会被反投影到
+         * 不同位置。不处理的话点云会"糊"成两层壳，看起来像几何退化，
+         * 实际是尺度不一致。宁可清空重来，也不要留下一片错的累积。
+         */
+        double denseScaleResetRatio{0.15};
     };
 
     /**

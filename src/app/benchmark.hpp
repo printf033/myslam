@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <fstream>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <utility>
@@ -173,7 +174,8 @@ namespace myslam::vio
                         {
                             initialized = true;
                             ++keyframeId;
-                            recordSample(samples, currentTime, init.initialPose->position, truth, skippedNoTruth);
+                            recordSample(samples, currentTime, init.initialPose->position, truth, skippedNoTruth, {},
+                                         init.initialPose->orientation);
                         }
                     }
                     else
@@ -218,7 +220,7 @@ namespace myslam::vio
                                 }
                                 ++keyframeId;
                                 recordSample(samples, currentTime, estimated, truth, skippedNoTruth,
-                                             outcome.poseCovariance);
+                                             outcome.poseCovariance, outcome.pose->orientation);
 
                                 if (!outcome.health.isHealthy)
                                 {
@@ -285,6 +287,10 @@ namespace myslam::vio
             double timestamp{0.0};
             domain::Vec3 estimated;
             domain::Vec3 groundTruth;
+            /// 估计姿态；NEES 要把世界系残差转到本体系才能与协方差同坐标
+            Eigen::Quaterniond estimatedOrientation{Eigen::Quaterniond::Identity()};
+            /// 真值姿态（用于旋转误差）
+            Eigen::Quaterniond truthOrientation{Eigen::Quaterniond::Identity()};
             /// 估计位置协方差；后端未提供时该样本不参与 NEES
             std::optional<domain::Mat3> positionCovariance{};
         };
@@ -319,7 +325,8 @@ namespace myslam::vio
 
         static void recordSample(std::vector<TrajectorySample> &out, double timestamp, const domain::Vec3 &estimated,
                                  const std::optional<domain::GroundTruth> &truth, std::size_t &skipped,
-                                 const domain::PoseCovariance &covariance = {})
+                                 const domain::PoseCovariance &covariance = {},
+                                 const Eigen::Quaterniond &estimatedOrientation = Eigen::Quaterniond::Identity())
         {
             if (!truth)
             {
@@ -331,7 +338,8 @@ namespace myslam::vio
             {
                 positionCovariance = *block;
             }
-            out.push_back(TrajectorySample{timestamp, estimated, truth->state.pose.position, positionCovariance});
+            out.push_back(TrajectorySample{timestamp, estimated, truth->state.pose.position, estimatedOrientation,
+                                           truth->state.pose.orientation, positionCovariance});
         }
 
         domain::RunReport evaluate(const std::vector<TrajectorySample> &samples, bool initialized,
@@ -370,8 +378,10 @@ namespace myslam::vio
             }
 
             double sumSqError = 0.0;
+            double rotationSquared = 0.0;
             std::vector<double> neesValues;
             neesValues.reserve(samples.size());
+            bool firstSample = true;
             for (const TrajectorySample &sample : samples)
             {
                 const domain::Vec3 residual = sample.estimated - sample.groundTruth;
@@ -382,9 +392,31 @@ namespace myslam::vio
                     report.maxError = error;
                 }
 
+                // 世界系锚点一致性：仿真 ATE 刻意不对齐（错位本身要被度量），
+                // 所以首个样本的误差就是整条轨迹的常值底噪。把它单独报出来，
+                // 才能区分「估计器不准」与「initialHeightMeters 设错 / 初始化
+                // 落在运动段」这两种完全不同的原因。
+                if (firstSample)
+                {
+                    report.anchorOffsetMeters = error;
+                    report.anchorRotationDeg =
+                        sample.estimatedOrientation.angularDistance(sample.truthOrientation) * 180.0 / std::numbers::pi;
+                    firstSample = false;
+                }
+
+                {
+                    const double angle = sample.estimatedOrientation.angularDistance(sample.truthOrientation);
+                    if (std::isfinite(angle))
+                    {
+                        rotationSquared += angle * angle;
+                    }
+                }
+
                 // 仿真路径的估计与真值本就同源（世界系由重力对齐定下，
-                // 真值来自同一仿真器），因此不需要 Umeyama 对齐，
-                // NEES 直接用位姿协方差的平移块。
+                // 真值来自同一仿真器），因此不需要 Umeyama 对齐。
+                // 但协方差来自 gtsam Pose3 的**局部切线**（平移块在本体系下），
+                // 而残差是世界系：必须先把残差旋到本体系，否则 NEES 混用两个
+                // 坐标系，数值上会随航向漂移而失真。
                 if (!sample.positionCovariance.has_value())
                 {
                     continue;
@@ -394,7 +426,8 @@ namespace myslam::vio
                 {
                     continue;
                 }
-                const double nees = residual.dot(ldlt.solve(residual));
+                const domain::Vec3 residualBody = sample.estimatedOrientation.conjugate() * residual;
+                const double nees = residualBody.dot(ldlt.solve(residualBody));
                 if (std::isfinite(nees) && nees >= 0.0)
                 {
                     neesValues.push_back(nees);
@@ -403,6 +436,8 @@ namespace myslam::vio
 
             report.keyframeCount = samples.size();
             report.rmse = std::sqrt(sumSqError / static_cast<double>(samples.size()));
+            report.rotationRmseDeg =
+                std::sqrt(rotationSquared / static_cast<double>(samples.size())) * 180.0 / std::numbers::pi;
 
             if (!neesValues.empty())
             {
@@ -419,6 +454,9 @@ namespace myslam::vio
             mylog::info("评估关键帧样本数 : {}", report.keyframeCount);
             mylog::info("整体平移 RMSE 误差: {:.4f} 米", report.rmse);
             mylog::info("最大轨迹偏差       : {:.4f} 米", report.maxError);
+            mylog::info("姿态 RMSE          : {:.3f} 度", report.rotationRmseDeg);
+            mylog::info("首样本锚点偏移     : {:.4f} 米 / {:.2f} 度（世界系锚点与真值的差，是 RMSE 的常值底噪）",
+                        report.anchorOffsetMeters, report.anchorRotationDeg);
             if (report.neesSamples > 0)
             {
                 // 理论期望值 = 3（位置三自由度）。判读：远大于 3 是过度自信，

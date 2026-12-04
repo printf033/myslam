@@ -32,6 +32,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <gtsam/base/numericalDerivative.h>
 #include <gtsam/geometry/Cal3_S2.h>
@@ -84,15 +85,58 @@ namespace myslam::adapters
          */
         [[nodiscard]] ::gtsam::Point3 worldPoint(const ::gtsam::Vector3 &inverseDepth) const
         {
-            const double rho = std::max(inverseDepth(2), kMinInverseDepth);
+            const double rho = softInverseDepth(inverseDepth(2));
             const ::gtsam::Point3 inAnchor(inverseDepth(0) / rho, inverseDepth(1) / rho, 1.0 / rho);
             return anchorPose_.transformFrom(inAnchor);
+        }
+
+        /**
+         * @brief 逆深度的软下界（处处可导）
+         *
+         * @c max(rho, eps) 在 rho = eps 处有一个硬拐点：两侧导数为 1 与 0，
+         * 二阶信息（以及依赖差分的求解器）在拐点附近会看到突变；rho 远小于
+         * eps 时函数完全平坦，数值上等同于「参数被冻结」。
+         *
+         * @c 0.5·(rho + sqrt(rho² + 4ε²)) 处处可导：rho >> ε 时 ≈ rho，
+         * rho <= 0 时仍给出正深度，且 @c d(rho_eff)/d(rho) >= 0.5。
+         *
+         * 需要说明的是：rho <= 0 对应「点被推到无穷远」，此时点在世界系里
+         * 的位置发散，重投影对 rho 的敏感度本来就会趋于 0（无穷远点不受平移
+         * 影响）。这层软下界解决的是**函数形态**（连续、无硬平台），不是
+         * 「让无穷远点重新可观测」——后者需要视觉观测本身提供基线。
+         */
+        [[nodiscard]] static double softInverseDepth(double rho) noexcept
+        {
+            constexpr double kEpsilon = 1e-6;
+            return 0.5 * (rho + std::sqrt(rho * rho + 4.0 * kEpsilon * kEpsilon));
         }
 
         [[nodiscard]] ::gtsam::Vector evaluateError(const ::gtsam::Pose3 &tWb, const ::gtsam::Vector3 &inverseDepth,
                                                     ::gtsam::OptionalMatrixType H1 = nullptr,
                                                     ::gtsam::OptionalMatrixType H2 = nullptr) const override
         {
+            // 点在相机后方时返回**有界**大残差并置零雅可比，与 gtsam
+            // `GenericProjectionFactor` 的 cheirality 分支同构。
+            //
+            // 旧实现用 `max(z, 1e-6)`：z < 0 时残差被推到 `fx·x·1e6`（≈1e9 px）、
+            // 雅可比同量级。Huber 把它降权到 ~1e-9，但**行范数仍是 1e4–1e8**，
+            // 进 iSAM2 的 Cholesky 分解会显著恶化条件数（其余因子都是 O(1)–O(10)）。
+            const ::gtsam::Point3 ptW = worldPoint(inverseDepth);
+            const ::gtsam::Pose3 tWc = tWb.compose(bodyPSensor_);
+            const ::gtsam::Point3 ptC = tWc.transformTo(ptW);
+            if (!(ptC.z() > kMinDepth) || !ptC.allFinite())
+            {
+                if (H1)
+                {
+                    *H1 = Eigen::MatrixXd::Zero(2, 6);
+                }
+                if (H2)
+                {
+                    *H2 = Eigen::MatrixXd::Zero(2, 3);
+                }
+                return ::gtsam::Vector2::Constant(2.0 * K_->fx());
+            }
+
             const std::function<::gtsam::Vector(const ::gtsam::Pose3 &, const ::gtsam::Vector3 &)> errorFunction =
                 [this](const ::gtsam::Pose3 &pose, const ::gtsam::Vector3 &landmark) -> ::gtsam::Vector
             { return this->project(pose, landmark); };
@@ -108,8 +152,10 @@ namespace myslam::adapters
             return project(tWb, inverseDepth);
         }
 
-        /// 逆深度下界：保证点在相机前方，同时让梯度在边界处保持有界
+        /// 逆深度下界：低于它视为「点在相机后方」，由 evaluateError 的 cheirality 分支处理
         static constexpr double kMinInverseDepth = 1e-6;
+        /// 相机前方的最小深度 (m)：低于它时重投影无意义
+        static constexpr double kMinDepth = 1e-6;
 
     private:
         [[nodiscard]] ::gtsam::Vector project(const ::gtsam::Pose3 &tWb, const ::gtsam::Vector3 &inverseDepth) const
@@ -118,10 +164,9 @@ namespace myslam::adapters
             const ::gtsam::Pose3 tWc = tWb.compose(bodyPSensor_);
             const ::gtsam::Point3 ptC = tWc.transformTo(ptW);
 
-            // 用 clamp 而不是提前返回大残差：大残差在数值微分下会变成常数，
-            // 雅可比退化成零，优化器在这一步拿到的是「无信息」，于是原地
-            // 停住而不是被推回可行域。
-            const double z = std::max(ptC.z(), 1e-6);
+            // z 已在 evaluateError 里做过 cheirality 判定，这里只需保留一个
+            // 数值下限防止除零（正常路径下不会触及）。
+            const double z = std::max(ptC.z(), kMinDepth);
             const ::gtsam::Vector2 predicted(K_->fx() * ptC.x() / z + K_->px(), K_->fy() * ptC.y() / z + K_->py());
             return predicted - measured_;
         }

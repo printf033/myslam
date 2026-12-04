@@ -7,7 +7,7 @@
 --
 -- 本文件只承载仿真与通用默认值。真实数据源各有一份专用配置，与本文件
 -- 一一对应：config/subt_handheld1.lua（SubT Handheld1）、config/tum_vi.lua
--- （TUM RGB-D freiburg1）；序列位置、内参与外参都写在对应文件里，
+-- （TUM VI Benchmark，cam0 + IMU0）；序列位置、内参与外参都写在对应文件里，
 -- C++ 源码中不保留任何数据集专属默认值。
 --
 -- dataset 节只保留与数据源无关的回放/可视化开关（rosbag 入口也读它），
@@ -94,7 +94,10 @@ vio = {
 
     -- 视觉观测噪声与鲁棒核
     pixelNoiseSigma = 1.0,             -- 特征点重投影高斯噪声 (像素)
-    huberLossDelta = 1.345,            -- Huber 损失阈值
+    -- Huber 阈值作用在**白化残差的模**上，像素因子是 2 维：
+    -- 2 维 95% 分位 = sqrt(chi2_2(0.95)) = 2.448。
+    -- （1.345 是 1 维的 95% 常数，用到 2 维上只覆盖 59.5%，会过度降权。）
+    huberLossDelta = 2.448,            -- Huber 损失阈值（2 维白化残差模）
     maxReprojectionError = 8.0,        -- 优化后外点软门限 (像素)
     maxReprojectionErrorHard = 15.0,   -- 优化后外点硬门限 (像素)，应不严于软门限
     maxReprojectionErrorPreopt = 50.0, -- 预优化预门控宽门限 (像素)，应最宽松
@@ -114,6 +117,20 @@ vio = {
     -- 与一次完整求解同量级）。1.0 = 只有已超像素门限的观测才复核；压到 0.25
     -- 会让单帧后端从 35 ms 涨到 106 ms，而轨迹逐位不变。
     chi2ShortCircuitRatio = 1.0,
+
+    -- 外点标记撤销：被标记为外点的路标不再参与优化，坐标从此冻结。若标记
+    -- 本身是错的（弱视差下深度未收敛、瞬时遮挡、协方差偏小导致误杀），旧
+    -- 行为下这个错误无法自愈。开启后，已标记的路标仍被投影探测，连续 N 帧
+    -- 像素残差回落到 maxReprojectionError 内即恢复参与优化。
+    -- 须明显大于 outlierStreakThreshold（标记要连续 3 帧，撤销应更严），
+    -- 否则会在门限边界反复翻转。0 = 关闭，退回「标记即永久」。
+    outlierRevivalStreakThreshold = 6,
+
+    -- 撤销门限 / 标记门限。标记用 8 px，撤销按这个比例取（0.5 → 4 px）。
+    -- 必须明显小于 1，否则残差在 8 px 附近抖动的路标会在「标记 / 撤销」
+    -- 之间形成极限环：每次翻转都让路标在建因子与不建因子之间切一次。
+    -- 中间地带（4–8 px）是死区，既不加速撤销也不清零计数。
+    outlierRevivalRatio = 0.5,
 
     -- 前端几何校验与空间均匀化
     enableRansac = true,          -- 用基础矩阵 RANSAC 剔除几何不一致的跟踪点
@@ -245,6 +262,21 @@ dataset = {
         trailMaxPoints = 20000, -- 轨迹小地图保留的最大点数
         videoFps = 0,           -- 0 = 跟随序列的相机频率；非 0 = 固定帧率
         playbackRate = 0.0,     -- 0 = 不限速；1 = 实时；2 = 两倍速
+        -- MASt3R 稠密深度面板：scripts/mast3r_depth.py 的 --output 目录。
+        -- 空 = 关闭。这是离线预计算的显示资源，不进估计器。
+        denseDepthPath = "",
+        viewDepthWidth = 260,
+        denseDepthMaxAge = 2.0,
+        showDensePointsInCloud = true,
+        densePointStep = 4,
+        denseScaleMinSamples = 15,
+        denseScaleSmoothing = 0.3,
+        -- 稠密点累积：true = 跨帧累积（能看到走遍的整个场景，但表面有厚度）；
+        -- false = 只显示当前这一张深度图反投影的点（干净，只有当前视角）
+        denseAccumulate = true,
+        denseVoxelSize = 0.15,    -- 体素去重边长（米）；越大越干净、细节越少
+        denseMaxPoints = 120000,  -- 累积上限，达到后停止插入
+        denseScaleResetRatio = 0.15, -- 尺度变化超过该比例就清空重建
     },
 }
 

@@ -1,15 +1,37 @@
--- myslam 运行期配置：TUM RGB-D（freiburg1）数据源专用
+-- myslam 运行期配置：TUM VI Benchmark（cam0 + IMU0）数据源专用
 --
 -- 由 myslam::config::load("config/tum_vi.lua", cfg) 载入：
---   * vio 节 -> 针孔内参（freiburg1 官方标定）、单位阵外参与 TUM 传感器噪声
+--   * vio 节 -> 相机内参、外参、IMU 噪声与算法参数
 --   * system 节 -> myslam::vio::SystemConfig
---   * dataset.intrinsics -> 回放入口读取的相机内参（与 vio 节保持一致）
+--   * dataset 节 -> 序列位置、回放专用内参/外参与回放选项
 --   * logger / fileManager 两节 -> 交给子库 mylog 应用
 --
--- 本文件是「数据源 ↔ 配置文件」一一对应约定下的 TUM 份：freiburg1 的内参、
--- 外参与 IMU 噪声都写在这里，C++ 源码中不再保留任何该数据集的默认值。
--- TUM RGB-D 没有陀螺仪，gyro 由真值姿态差分合成（见 4_tum_vio.cpp），因此
--- 外参必须是单位阵（body 系与相机系重合），IMU 噪声按 Kinect 实测谱密度给。
+-- 本文件对应 data/tumvi/dataset-room1_512_16，原始标定取自该序列自带的
+-- dso/camchain.yaml（cam0 的 T_cam_imu、intrinsics、distortion_coeffs）与
+-- dso/imu_config.yaml（Allan 实测 + Kalibr 惯例的“膨胀”噪声）。C++ 源码中
+-- 不保留任何该数据集的默认值。
+--
+-- ============================================================================
+-- 为什么选 TUM VI
+-- ============================================================================
+-- TUM VI 每条约 200 Hz 的真实 6 轴 IMU：本序列实测 28122 条 / 141.0 s =
+-- 199.4 Hz，角速度是**测量值**而非从真值姿态差分合成。因此由此算出的
+-- ATE / RPE 可以当作标准 VIO 的精度数字。
+--
+-- 动捕真值在序列首尾以 ~117 Hz 提供，中段由视觉惯性桥接，因此中段误差里
+-- 含有数据提供方自己的滑窗估计成分，读 ATE 时要把这段口径记住。
+--
+-- ============================================================================
+-- 两处与常规针孔不同的处理
+-- ============================================================================
+-- 1. 相机模型。TUM VI cam0 是 **equidistant（Kannala-Brandt）** 鱼眼，由
+--    domain::EquidistantCameraModel 直接消费原始像素，不做预矫正。
+--    theta_d = theta * (1 + k1*theta^2 + k2*theta^4 + k3*theta^6 + k4*theta^8)。
+--    不要把这些系数塞进 radtan 的 k1/k2 槽位：两个参数族不同，不能互相换算，
+--    那样会让去畸变管线按错误的几何重映射，误差静默变大。
+--
+-- 2. 图像是 512x512 **16 位灰度** PNG，不是 8 位 RGB。OpenCV 按
+--    IMREAD_GRAYSCALE 线性缩放到 8 位。
 --
 -- 安全说明：脚本在未注册标准库的裸 lua_State 中执行，io / os / package /
 -- debug 均不可用，配置脚本无法读写文件或启动进程。字段类型不符会被忽略，
@@ -27,54 +49,66 @@ vio = {
     -- 未知名字在装配期报错，不会静默回退到默认实现。
     estimator = "gtsam_fixed_lag",
 
-    -- 相机模型：pinhole（针孔）或 mei（鱼眼）。gtsam_fixed_lag 折算为虚拟针孔，
-    -- 支持全向重投影的估计器可直接使用 mei；
-    -- mei 时下面的 xi / k1 / k2 / p1 / p2 / pinholeScale 才会生效。
-    model = "pinhole",
-    -- 相机内参（TUM freiburg1 官方标定，针孔模型）
-    fx = 517.306408,
-    fy = 516.469215,
-    cx = 318.643040,
-    cy = 255.313989,
-    imageWidth = 640,
-    imageHeight = 480,
-    -- freiburg1 的径向畸变很大（k1≈0.26, k2≈-0.95），回放时由
-    -- TumReplaySource 预计算重映射表矫正到无畸变图；不矫正的话图像边缘的
-    -- 重投影误差可达几十像素。
-    xi = 0.0,
-    k1 = 0.262383,
-    k2 = -0.953104,
-    p1 = -0.005358,
-    p2 = 0.002628,
-    pinholeScale = 1.0,
+    -- 相机模型：pinhole（针孔）、mei（统一全向）或 equidistant（Kannala-Brandt 鱼眼）。
+    -- gtsam_fixed_lag 折算为虚拟针孔：鱼眼类模型（mei / equidistant）叠一层
+    -- 缩放针孔，供只接受 Cal3_S2 的后端。
+    model = "equidistant",
+
+    -- 相机内参（TUM VI cam0 官方标定，dso/camchain.yaml，512x512）
+    fx = 190.97847715128717,
+    fy = 190.9733070521226,
+    cx = 254.93170605935475,
+    cy = 256.8974428996504,
+    imageWidth = 512,
+    imageHeight = 512,
+
+    -- 畸变：TUM VI cam0 的 equidistant 系数（dso/camchain.yaml）。
+    -- 映射关系 theta_d = theta*(1 + k1*theta^2 + k2*theta^4 + k3*theta^6 + k4*theta^8)，
+    -- 其中 theta 是入射角。本序列 f=190.98、cx≈254.93，图像角点处
+    -- r/f ≈ 1.90 > pi/2，确证超过 180° 视场，针孔模型表达不了。
+    xi = 0.0, -- MEI 专有；equidistant 下不参与几何
+    k1 = 0.0034823894022493434,
+    k2 = 0.0007150348452162257,
+    k3 = -0.0020532361418706202,
+    k4 = 0.00020293673591811182,
+    p1 = 0.0, -- MEI 专有切向畸变；equidistant 下不参与几何
+    p2 = 0.0,
+    -- 虚拟针孔焦距缩放（鱼眼类模型专用）：虚拟焦距 = fx * scale。
+    -- 取值由“想覆盖多大入射角”决定：tan(theta_max) = min(cx,cy)/(fx*scale)。
+    --   scale = 1.0 -> theta_max ≈ 53°（不缩放，无重采样，但只用到中心区）
+    --   scale = 0.5 -> theta_max ≈ 69.5°（本值，覆盖大部分有效视场）
+    --   scale = 0.3 -> theta_max ≈ 77°
+    -- 越小覆盖越宽，但虚拟像素密度降得越低；前端会丢弃落在虚拟画幅外的射线。
+    pinholeScale = 0.5,
 
     -- 相机相对 IMU 的外参 tBc（Camera in Body frame）
-    -- TUM RGB-D 的 gyro 由真值相机姿态差分合成，body 系与相机系重合，
-    -- 所以外参必须是单位阵；继承别的安装参数会让每帧重投影偏几十像素。
+    -- 取自 dso/camchain.yaml 的 cam0.T_cam_imu（4x4），旋转已转四元数，
+    -- 回转校验误差 7.7e-16。body 系即 IMU 系。
     extrinsic = {
-        quaternion = { w = 1.0, x = 0.0, y = 0.0, z = 0.0 },
-        translation = { x = 0.0, y = 0.0, z = 0.0 },
+        quaternion = { w = -0.007688510750625, x = -0.013355443369657, y = -0.694796521648944, z = 0.719041245297768 },
+        translation = { x = 0.047279882249144, y = -0.047443232143367, z = -0.068199960506630 },
     },
 
-    -- IMU 噪声特性（连续时间功率谱密度，200 Hz 采样下样本标准差 = sigma / sqrt(dt)）
-    -- TUM 的传感器特性与常规手持 MEMS 差别很大：gyro 由真值差分，物理上无零偏、
-    -- 噪声极低；accel 是 Kinect 加速度计，实测白噪声谱密度约 0.003 m/s^2/sqrt(Hz)。
-    accelNoiseSigma = 0.0030, -- 加速度计白噪声 (m/s^2 / sqrt(Hz))
-    gyroNoiseSigma = 1.0e-5,  -- 陀螺仪白噪声（真值差分，近似无噪声）
-    accelBiasRw = 0.001,      -- 加速度计零偏随机游走 (m/s^3 / sqrt(Hz))
-    gyroBiasRw = 1.0e-5,      -- 陀螺仪零偏随机游走（真值差分，近似无零偏）
+    -- IMU 噪声特性（连续时间噪声密度，200 Hz 下样本标准差 = sigma / sqrt(dt)）
+    -- 取自 dso/imu_config.yaml 的“膨胀”值（白噪声 x2、零偏随机游走 x10），
+    -- 原作者说明这是配合 Kalibr 相机-IMU 标定能用的保守上界。Allan 原始值
+    -- 更低：accel 0.0014 / 8.6e-5，gyro 8.0e-5 / 2.2e-6。
+    accelNoiseSigma = 0.0028, -- 加速度计白噪声 (m/s^2 / sqrt(Hz))
+    gyroNoiseSigma = 0.00016, -- 陀螺仪白噪声 (rad/s / sqrt(Hz))
+    accelBiasRw = 0.00086,    -- 加速度计零偏随机游走 (m/s^3 / sqrt(Hz))
+    gyroBiasRw = 0.000022,    -- 陀螺仪零偏随机游走 (rad/s^2 / sqrt(Hz))
     integrationNoise = 1e-8,  -- 数值积分不确定度
-    imuRateHz = 200.0,        -- IMU 采样率 (Hz)：采样步长由它派生，不再单独配置
+    imuRateHz = 200.0,        -- IMU 采样率 (Hz)，本序列实测 199.4 Hz
 
     -- 重力常数
     gravityMagnitude = 9.81, -- 重力加速度模长 (m/s^2)
 
-    -- 相机-IMU 时间偏移 (s)：正值表示相机时间戳比 IMU 晚。由回放的时间同步器
-    -- 统一扣除；目前是固定常数，不做在线估计。
+    -- 相机-IMU 时间偏移 (s)：正值表示相机时间戳比 IMU 晚。TUM VI 是硬件同步，
+    -- 官方已对齐，故为 0。由回放的时间同步器统一扣除；目前不做在线估计。
     timeOffsetSeconds = 0.0,
 
-    -- 曝光时长 (s)：图像内容对应曝光中点（触发时刻 + exposure/2）。数据集
-    -- timestamps.txt 只记录触发时刻且无曝光元数据，保持 0 即不修正。
+    -- 曝光时长 (s)：图像内容对应曝光中点（触发时刻 + exposure/2）。
+    -- TUM VI 提供光度标定（含曝光时间），但本序列包里未随附，保持 0 即不修正。
     exposureSeconds = 0.0,
 
     -- 初始化阶段是否做静止检测与重力粗对齐。设为 false 即消融实验：不估初始
@@ -91,13 +125,26 @@ vio = {
 
     -- 视觉观测噪声与鲁棒核
     pixelNoiseSigma = 1.0,             -- 特征点重投影高斯噪声 (像素)
-    huberLossDelta = 1.345,            -- Huber 损失阈值
+    -- Huber 阈值作用在**白化残差的模**上，像素因子是 2 维：
+    -- 2 维 95% 分位 = sqrt(chi2_2(0.95)) = 2.448。
+    -- （1.345 是 1 维的 95% 常数，用到 2 维上只覆盖 59.5%，会过度降权。）
+    huberLossDelta = 2.448,            -- Huber 损失阈值（2 维白化残差模）
     maxReprojectionError = 8.0,        -- 优化后外点软门限 (像素)
     maxReprojectionErrorHard = 15.0,   -- 优化后外点硬门限 (像素)，应不严于软门限
     maxReprojectionErrorPreopt = 50.0, -- 预优化预门控宽门限 (像素)，应最宽松
     outlierStreakThreshold = 3,        -- 软门限连续超限多少帧后标记为外点
     postOptOutlierMarking = true,      -- 诊断开关：优化后是否永久标记外点
     preoptTemporaryRejection = true,   -- 诊断开关：预优化是否临时拒绝超限观测
+
+    -- 外点标记审计：把每次标记的决策现场写到 CSV，离线用 mocap 真值复核。
+    -- 空字符串 = 关闭。估计器只负责记录，判定正确性由离线脚本负责。
+    outlierAuditPath = "",
+    -- 审计对照组：每帧额外记录多少个「被接受」的观测。0 = 关闭。
+    -- 没有对照组就无法区分「门控有效」与「审计工具坏了」。
+    outlierAuditAcceptedPerFrame = 0,
+    -- 外点标记可撤销：被标记路标连续 N 帧残差回落到撤销门限内即恢复优化
+    outlierRevivalStreakThreshold = 6,
+    outlierRevivalRatio = 0.5,         -- 撤销门限 = ratio × maxReprojectionError
 
     -- 关键帧选取策略
     minParallaxPx = 20.0,              -- 触发关键帧的平均视差阈值 (像素)
@@ -106,8 +153,7 @@ vio = {
     maxKeyframeInterval = 0.45,        -- 强制插入关键帧的最大时间间隔 (s)
     minTriangulationParallaxPx = 3.0,  -- 三角化所需最小视差 (像素)
     landmarkGateWarmupObs = 4,         -- 新路标门控保护期（观测次数）
-    -- 有效路标的相机系深度区间 (m)。超出该区间的路标投影因子雅可比随 1/z 发散，
-    -- 单条观测即可让线性系统病态（iSAM2 抛 IndeterminateSystemException）。
+    -- 有效路标的相机系深度区间 (m)。TUM VI room1 是室内房间，深度上限收到 20 m。
     minLandmarkDepth = 0.3,            -- 深度下限，低于此值（含相机后方）视为几何无效
     maxLandmarkDepth = 20.0,           -- 深度上限
     minVisualFactorsForHealth = 5,     -- 视觉因子低于此值视为视觉失去约束能力
@@ -143,8 +189,8 @@ vio = {
     recoveryVelSigma = 0.2,
     recoveryBiasSigma = 0.1,
 
-    -- 在线回环：TUM 单程序列通常不足以形成时间隔断后的重访，默认关闭。
-    -- 需要验证回环链路时，把 enabled 打开并把时间隔断/搜索半径调小。
+    -- 在线回环。room1 是单房间序列，全程有共视，不构成时间隔断后的重访，
+    -- 默认关闭；需要验证回环链路时再打开并调小时间隔断。
     loopClosureEnabled = false,
     loopFeaturesPerFrame = 2000,
     loopSearchRadiusMeters = 22.0,
@@ -158,10 +204,11 @@ vio = {
 -- =============================================================================
 -- 运行时序与验收门限
 -- 注意：IMU 采样步长 = 1 / vio.imuRateHz，不是可配项。
+-- 回放路径下这些是仿真/门限参数，序列实际时长由数据决定（room1 = 141.0 s）。
 -- =============================================================================
 system = {
     cameraDt = 0.050,     -- 相机采样步长 (s)，对应 20 Hz，须不小于 IMU 采样步长
-    totalDuration = 5.0,  -- 仿真/运行时长 (s)
+    totalDuration = 5.0,  -- 仿真运行时长 (s)，回放路径不生效
     rmseThreshold = 0.20, -- 平移 RMSE 验收门限 (m)
     initTimeout = 2.0,    -- 初始化超时 (s)：超时后放宽静止检测，避免从运动状态开始时卡死
     -- 初始化写入的世界系高度 (m)：世界系原点取初始 IMU 位置，水平面由重力对齐确定，
@@ -170,18 +217,19 @@ system = {
 }
 
 -- =============================================================================
--- 数据集回放（仅 2_subt_dataset 使用；本节为纯数据，不需要 OpenCV 即可解析）
+-- 数据集回放（本节为纯数据，不需要 OpenCV 即可解析）
 -- =============================================================================
 dataset = {
     -- -------------------------------------------------------------------------
     -- 序列位置（相对仓库根目录；也可以写绝对路径）
     --
     -- 约定在仓库根目录运行，相对路径都按当前工作目录解析。
-    -- 换一条序列只改 root（或再调 replay.startFrame）。
+    -- 换一条序列只改 root。
+    -- 注意：目录内必须是 ASL 的 mav0 布局（cam0/ + imu0/ + mocap0/），
+    -- 由 src/sensor/mav0_dataset.hpp 读取。
     -- -------------------------------------------------------------------------
     sequence = {
-        -- TUM 入口（4_tum_vio）用位置参数传序列目录，不读本节；留空避免误导。
-        root = "",
+        root = "../data/tumvi/dataset-room1_512_16/mav0",
     },
 
     -- -------------------------------------------------------------------------
@@ -196,24 +244,37 @@ dataset = {
         source = "config",
         file = "",
 
-        model = "pinhole",
-        fx = 517.306408,
-        fy = 516.469215,
-        cx = 318.643040,
-        cy = 255.313989,
+        model = "equidistant",
+        fx = 190.97847715128717,
+        fy = 190.9733070521226,
+        cx = 254.93170605935475,
+        cy = 256.8974428996504,
         xi = 0.0,
-        k1 = 0.262383,
-        k2 = -0.953104,
-        p1 = -0.005358,
-        p2 = 0.002628,
-        pinholeScale = 1.0,
-        imageWidth = 640,
-        imageHeight = 480,
+        k1 = 0.0034823894022493434,
+        k2 = 0.0007150348452162257,
+        k3 = -0.0020532361418706202,
+        k4 = 0.00020293673591811182,
+        p1 = 0.0,
+        p2 = 0.0,
+        pinholeScale = 0.5,
+        imageWidth = 512,
+        imageHeight = 512,
+    },
+
+    -- -------------------------------------------------------------------------
+    -- 回放专用相机-IMU 外参：T_imu_cam，相机在 IMU 系下的位姿。
+    --
+    -- 不写这一节就沿用 vio.extrinsic。这里显式写一遍，让「回放读哪份外参」
+    -- 不依赖 vio 节是否被改动。
+    -- -------------------------------------------------------------------------
+    extrinsic = {
+        quaternion = { w = -0.007688510750625, x = -0.013355443369657, y = -0.694796521648944, z = 0.719041245297768 },
+        translation = { x = 0.047279882249144, y = -0.047443232143367, z = -0.068199960506630 },
     },
 
     -- -------------------------------------------------------------------------
     -- MASt3R 内参估计选项（仅 intrinsics.source = "mast3r" 时使用）
-    -- TUM 自带官方标定，正常不需要这一节；保留字段以便按需开启。
+    -- TUM VI 带官方标定，正常不需要这一节；保留字段以便按需开启。
     -- -------------------------------------------------------------------------
     mast3r = {
         python = "",     -- 空 = 环境变量 MYSLAM_PYTHON，再退回 python3
@@ -228,10 +289,10 @@ dataset = {
     -- 回放范围与输出
     -- -------------------------------------------------------------------------
     replay = {
-        outputTum = "", -- 关键帧轨迹输出（TUM 格式），空串 = 由入口程序按序列名生成
-        plyPath = "",   -- 路标/轨迹点云导出路径，空串 = 不导出
-        startFrame = 0, -- TUM 序列从运动开始，无 SubT 那样的前段空洞问题
-        maxFrames = 0,     -- 最多处理的图像帧数，0 = 全部
+        outputTum = "build-release/tumvi_room1.tum", -- 关键帧轨迹输出（TUM 格式），空串 = 不写
+        plyPath = "",      -- 路标/轨迹点云导出路径，空串 = 不导出
+        startFrame = 0,    -- room1 无前段空洞，从第 0 帧开始
+        maxFrames = 0,     -- 最多处理的图像帧数，0 = 全部（2821 帧）
         stride = 1,        -- 每隔多少帧取一帧，最小 1
         maxFeatures = 200, -- 每帧特征数上限
         maxDuration = 0.0, -- 最长回放时长 (s)，0 = 不限
@@ -252,6 +313,24 @@ dataset = {
         trailMaxPoints = 20000, -- 轨迹小地图保留的最大点数
         videoFps = 0,           -- 0 = 跟随序列的相机频率；非 0 = 固定帧率
         playbackRate = 0.0,     -- 0 = 不限速；1 = 实时；2 = 两倍速
+
+        -- MASt3R 稠密深度面板：scripts/mast3r_depth.py 的输出目录。
+        -- 空 = 关闭。这是离线预计算的显示资源，不进估计器。
+        denseDepthPath = "",
+        viewDepthWidth = 260,   -- 深度面板宽度（正方形，高度同宽）
+        denseDepthMaxAge = 2.0, -- 深度图与当前帧的最大时间差（秒），超过显示 stale
+        -- 把深度反投影成点云叠进 3D 面板。尺度由「同像素 VIO 路标深度 /
+        -- MASt3R 深度」的中位数在线估计；路标样本不足时整层不画。
+        showDensePointsInCloud = true,
+        densePointStep = 4,       -- 每 4 像素取一个点（1 = 全分辨率，太密）
+        denseScaleMinSamples = 15, -- 尺度估计最少路标数
+        denseScaleSmoothing = 0.3, -- 尺度低通系数
+        -- 稠密点累积：true = 跨帧累积（能看到走遍的整个场景，但表面有厚度）；
+        -- false = 只显示当前这一张深度图反投影的点（干净，只有当前视角）
+        denseAccumulate = true,
+        denseVoxelSize = 0.15,    -- 体素去重边长（米）；越大越干净、细节越少
+        denseMaxPoints = 120000,  -- 累积上限，达到后停止插入
+        denseScaleResetRatio = 0.15, -- 尺度变化超过该比例就清空重建
     },
 }
 

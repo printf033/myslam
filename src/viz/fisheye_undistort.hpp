@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file mei_undistort.hpp
+ * @file fisheye_undistort.hpp
  * @brief 把原始鱼眼图重映射成目标画幅，供可视化对照。
  *
  * @par 映射链路由相机模型定义
@@ -10,8 +10,12 @@
  * 投回原始像素。这条链路与跟踪器完全一致（同一个模型对），因此叠加在
  * 去畸变图上的特征点不会错位。
  *
- * 重构前本文件自己重写了一遍 MEI 投影公式，与跟踪器各自维护——任何一处
- * 公式修正都要在两处同步。现在只有模型知道公式，本文件只负责查表。
+ * @par 与具体鱼眼模型无关
+ *
+ * 本类不包含任何投影公式——MEI 与 equidistant（Kannala-Brandt）都由对应的
+ * @c ICameraModel 实现回答。类名曾经叫 @c MeiUndistorter，那时项目只有 MEI；
+ * 现在改为 @c FisheyeUndistorter，名字不再预设模型。传什么模型就按什么模型
+ * 重映射，面板标题也从模型实际返回的名字拼出来。
  */
 
 #include "domain/camera_model.hpp"
@@ -20,6 +24,7 @@
 #include <memory>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#include <string>
 
 namespace myslam::viz
 {
@@ -27,11 +32,11 @@ namespace myslam::viz
     /**
      * @brief 原始图像 -> 目标画幅的重映射器
      */
-    class MeiUndistorter
+    class FisheyeUndistorter
     {
     public:
-        MeiUndistorter(std::shared_ptr<const domain::ICameraModel> source,
-                       std::shared_ptr<const domain::ICameraModel> target)
+        FisheyeUndistorter(std::shared_ptr<const domain::ICameraModel> source,
+                           std::shared_ptr<const domain::ICameraModel> target)
             : source_(std::move(source)),
               target_(std::move(target)),
               mapX_(target_->imageHeight(), target_->imageWidth(), CV_32FC1),
@@ -39,6 +44,17 @@ namespace myslam::viz
               sourceMask_(source_->imageHeight(), source_->imageWidth(), CV_8UC1, cv::Scalar(0))
         {
             buildMaps();
+        }
+
+        /**
+         * @brief 面板标题：由两个模型自己报的名字拼成
+         *
+         * 写死 "MEI undistorted" 是明确的错误信号：TUM VI 跑的是 equidistant，
+         * 标题却告诉使用者这是 MEI。名字只能从模型取，配置换模型时标题自动跟着换。
+         */
+        [[nodiscard]] std::string caption() const
+        {
+            return std::string(source_->name()) + " -> " + std::string(target_->name());
         }
 
         /**

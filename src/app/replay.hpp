@@ -369,13 +369,18 @@ namespace myslam::dataset
                     mylog::error("[回放] 重建后的流水线无效，终止回放: {}", segment->pipeline.error());
                     return false;
                 }
+                const domain::MapId nextMap = vio::generationAfterRebuild(previousMap, previousState.has_value());
                 if (previousState)
                 {
-                    segment->pipeline.inheritMapGeneration(previousMap, /*hasAnchor=*/true);
+                    segment->pipeline.inheritMapGeneration(nextMap, /*hasAnchor=*/true);
                 }
                 else
                 {
-                    segment->pipeline.beginNewMapGeneration();
+                    // 新流水线的 activeMap 默认是 0，直接调用 beginNewMapGeneration()
+                    // 只会得到 1，与上一段无关：两次「无终态重建」会把两套互不相关的
+                    // 坐标系都命名成 map 1，位姿图的 (map,id) 键与跨地图过滤同时失效。
+                    // 世代号必须由上一段单调递增（generationAfterRebuild 统一了这条规则）。
+                    segment->pipeline.inheritMapGeneration(nextMap, /*hasAnchor=*/false);
                 }
                 // 新段从断裂处继续，而不是回到原点：否则轨迹在段边界跳回
                 // (0,0,0)，导出的 TUM 与点云都不是一条连续轨迹。
@@ -509,6 +514,17 @@ namespace myslam::dataset
                     observation.imuSamples = report.imuSamples;
                     observation.resets = report.resets;
                     observation.keyframeId = keyframeId;
+
+                    // 三维视图需要当前地图。快照在这里取一次：它是上一帧末尾的状态，
+                    // 对实时显示而言滞后一帧不可见；但如果不给，3D 面板只能一直空着。
+                    // 代价是每帧一次 vector 拷贝，故只在真正跟踪后取。
+                    domain::EstimateSnapshot frameSnapshot;
+                    if (segment->pipeline.tracking())
+                    {
+                        frameSnapshot = segment->pipeline.snapshot();
+                        observation.snapshot = &frameSnapshot;
+                    }
+
                     observer_->onFrame(observation);
                     if (observer_->quitRequested())
                     {

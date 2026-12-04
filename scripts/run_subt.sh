@@ -26,6 +26,7 @@ BUILD_TYPE="${BUILD_TYPE:-Release}"
 JOBS="${JOBS:-$(nproc)}"
 # 1 = 从 thirdparty/opencv 子模块构建 OpenCV（默认用系统包）
 OPENCV_BUNDLED="${OPENCV_BUNDLED:-0}"
+DENSE_DIR_OPT=""
 CONFIG="${MYSLAM_CONFIG:-$ROOT/config/subt_handheld1.lua}"
 DO_BUILD=1
 PLOT=0
@@ -38,6 +39,7 @@ usage() {
   --config FILE      使用指定的 Lua 配置（默认 config/subt_handheld1.lua）
   --plot             回放结束后用 matplotlib 画轨迹图（读配置里的输出路径）
   --no-build         跳过配置与编译，直接运行已有二进制
+  --dense-dir DIR    MASt3R 深度图目录（同 dataset.viz.denseDepthPath）
   -h, --help         显示本帮助
 
 构建相关用环境变量控制:
@@ -55,6 +57,7 @@ while [ $# -gt 0 ]; do
         --config)   CONFIG="$2"; shift 2 ;;
         --plot)     PLOT=1; shift ;;
         --no-build) DO_BUILD=0; shift ;;
+        --dense-dir) DENSE_DIR_OPT="$2"; shift 2 ;;
         -h|--help)  usage; exit 0 ;;
         *) echo "未知参数: $1（运行时配置请写进 $(basename "$CONFIG")）" >&2; usage >&2; exit 2 ;;
     esac
@@ -96,7 +99,18 @@ fi
 # 相对路径（含 lua 里的 dataset.sequence.root）按仓库根解析
 cd "$ROOT"
 echo "==> 回放配置: $CONFIG"
-"$BIN" --config "$CONFIG"
+EFFECTIVE_CONFIG="$CONFIG"
+if [ -n "$DENSE_DIR_OPT" ]; then
+    # 用临时配置注入路径，不动受版本控制的配置：每条序列的深度目录都不同
+    EFFECTIVE_CONFIG="$BUILD_DIR/dense_tmp.lua"
+    sed "s|^\\([[:space:]]*denseDepthPath[[:space:]]*=[[:space:]]*\\)\".*\"|\\1\"$DENSE_DIR_OPT\"|" \
+        "$CONFIG" > "$EFFECTIVE_CONFIG"
+    if ! grep -q "denseDepthPath = \"$DENSE_DIR_OPT\"" "$EFFECTIVE_CONFIG"; then
+        echo "⚠️  配置里没有 denseDepthPath 字段，注入失败" >&2
+        EFFECTIVE_CONFIG="$CONFIG"
+    fi
+fi
+"$BIN" --config "$EFFECTIVE_CONFIG"
 
 if [ "$PLOT" -eq 1 ]; then
     # 从 lua 里取输出路径：单行 `key = "value"` 写法，与 config.lua 的约定一致
