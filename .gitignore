@@ -2,3 +2,10 @@
 build*/
 
 *.log
+
+# 评审/检查产物：由工具生成，可随时重跑，不入版本库
+.egm-review/
+
+# Python 缓存：研究脚本的解释器产物，与 src/ 无关
+__pycache__/
+*.pyc
