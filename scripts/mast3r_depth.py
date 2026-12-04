@@ -70,6 +70,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--fps", type=float, default=0.0, help="with --image-dir and no --timestamps: assume this frame rate")
     parser.add_argument("--output", required=True, help="output directory")
     parser.add_argument("--stride", type=int, default=20, help="sample every N-th camera frame")
+    parser.add_argument(
+        "--start-frame",
+        type=int,
+        default=0,
+        help="first frame index to sample (use the replay startFrame so the export covers the played range)",
+    )
     parser.add_argument("--max-pairs", type=int, default=0, help="stop after N pairs (0 = no limit)")
     parser.add_argument(
         "--weights",
@@ -255,7 +261,7 @@ def main(argv: list[str]) -> int:
     else:
         images = read_mav0_images(sequence)
         image_usec = {}
-    sampled = images[:: max(1, args.stride)]
+    sampled = images[max(0, args.start_frame) :: max(1, args.stride)]
     pairs = list(zip(sampled[:-1], sampled[1:]))
     if args.max_pairs > 0:
         pairs = pairs[: args.max_pairs]
@@ -263,7 +269,10 @@ def main(argv: list[str]) -> int:
         raise SystemExit("no image pairs to process (sequence too short or stride too large)")
 
     print(f"[info] sequence {sequence}")
-    print(f"[info] {len(images)} frames, sampling every {args.stride} -> {len(pairs)} pairs")
+    print(
+        f"[info] {len(images)} frames, sampling every {args.stride} from frame {max(0, args.start_frame)} "
+        f"-> {len(pairs)} pairs"
+    )
     print(f"[info] device {device}")
 
     weights = Path(args.weights).expanduser() if args.weights else default_weights()
