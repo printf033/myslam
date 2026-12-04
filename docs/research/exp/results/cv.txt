@@ -1,0 +1,28 @@
+[imu] 列顺序判定: w|a (与 header 一致)  (|c0-2|中位=1.262, |c3-5|中位=9.967)
+[imu] 列顺序判定: w|a (与 header 一致)  (|c0-2|中位=1.262, |c3-5|中位=9.967)
+[data] sweep: healthy 0  faulty 0
+[imu] 列顺序判定: a|w (与 header 相反)  (|c0-2|中位=9.816, |c3-5|中位=0.859)
+[imu] 列顺序判定: a|w (与 header 相反)  (|c0-2|中位=9.816, |c3-5|中位=0.859)
+[data] sweep_room2: healthy 357  faulty 273
+[imu] 列顺序判定: a|w (与 header 相反)  (|c0-2|中位=9.851, |c3-5|中位=0.841)
+[imu] 列顺序判定: a|w (与 header 相反)  (|c0-2|中位=9.851, |c3-5|中位=0.841)
+[data] sweep_room3: healthy 357  faulty 273
+
+可用于交叉验证的序列: ['sweep_room2', 'sweep_room3']
+
+==============================================================================
+留一序列交叉验证
+            训练            测试      AUC      虚警5%检出      虚警2%检出
+   sweep_room3   sweep_room2   0.9774       87.5%       85.7%
+   sweep_room2   sweep_room3   0.9946       95.6%       92.3%
+
+  平均 AUC = 0.9860
+  平均 虚警5% 检出率 = 91.6%
+  平均 虚警2% 检出率 = 89.0%
+
+  对照 in-sample（合并标定）AUC = 0.9849
+  迁移损失 ≈ -0.0011
+
+  标定迁移检查（测试序列上健康样本的 χ² 均值应 ≈3）:
+    train=             sweep_room3 test=sweep_room2    χ²均值=4.01 中位=0.63
+    train=             sweep_room2 test=sweep_room3    χ²均值=7.38 中位=2.70
