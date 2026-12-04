@@ -316,7 +316,13 @@ namespace myslam::viz
                 {
                     continue;
                 }
-                const auto uv = targetModel_->project(pointCamera);
+                // 必须用**源**模型：深度图是 MASt3R 对原始图像（cam_0/*.png）
+                // 逐像素算出来的，像素坐标语义是原始鱼眼像素。用 target（虚拟
+                // 针孔，pinholeScale=0.4）会把同一个 3D 点投到完全不同的像素上：
+                // 这份 subt 标定下 30° 离轴差 20 px、45° 差 70 px、60° 已越出画幅。
+                // 后果是查到的深度属于错误的像素——尺度估计被边缘点污染，
+                // 而画面看上去只是「点云有点糊」，不报任何错。
+                const auto uv = sourceModel_->project(pointCamera);
                 if (!uv.has_value())
                 {
                     continue;
@@ -397,7 +403,9 @@ namespace myslam::viz
                     {
                         continue;
                     }
-                    const auto ray = targetModel_->unproject(domain::Vec2(u, v));
+                    // 同理必须用源模型反投影：像素 (u,v) 是深度图的坐标，
+                    // 也就是原始图像坐标。
+                    const auto ray = sourceModel_->unproject(domain::Vec2(u, v));
                     if (!ray.has_value())
                     {
                         continue;

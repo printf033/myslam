@@ -312,9 +312,16 @@ def main(argv: list[str]) -> int:
 
         feed = make_pairs(imgs, scene_graph="complete")
         result = inference(feed, model, device=device, batch_size=args.batch, verbose=False)
-        pred = result["pred1"]  # frame B predicted from frame A
+        # pred1 属于 batch 的 view1。make_pairs(complete) 会先追加 (b, a) 再追加
+        # (a, b)（symmetrize），所以 view1 是 **b**：下面按 b 取点图、按 b 命名
+        # 文件、按 b 记时间戳，三者必须一致。
+        # （已实测：view1[0].instance == '1'，即 path_b。）
+        pred = result["pred1"]  # frame B, predicted in its own camera frame
 
-        pts3d = pred["pts3d"][0].detach().float().cpu().numpy()  # (H', W', 3) in A's camera frame
+        # (H', W', 3)，活在 **B 自己的相机系**下（dust3r 的 get_pred_pts3d 注释：
+        # "pts3d from my camera"）。C++ 侧因此把这个尺度当作「该深度图所属
+        # 帧的相机系」，与锚点帧的选择对齐 —— 两边若不一致，尺度比会系统性偏移。
+        pts3d = pred["pts3d"][0].detach().float().cpu().numpy()  # (H', W', 3) in B's camera frame
         conf = pred["conf"][0].detach().float().cpu().numpy()
         depth = pts3d[..., 2]
 
