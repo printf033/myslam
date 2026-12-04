@@ -96,6 +96,21 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
+# --no-build 最容易踩的坑：二进制还在，但源码已经改过（或者在别的构建目录
+# 里构建过新版本），于是看到的是旧界面。这里把「谁比谁新」变成机制：
+# 只要 src/ 或 examples/ 下有源文件比二进制新，就明确拒绝并提示重建。
+if [ "$DO_BUILD" -eq 0 ]; then
+    stale=$(find "$ROOT/src" "$ROOT/examples" -type f \( -name '*.hpp' -o -name '*.cpp' \) \
+                -newer "$BIN" -print -quit 2>/dev/null)
+    if [ -n "$stale" ]; then
+        echo "❌ --no-build 指定的二进制已过期:" >&2
+        echo "     二进制: $BIN ($(date -r "$BIN" '+%Y-%m-%d %H:%M'))" >&2
+        echo "     较新的源码: ${stale#$ROOT/}" >&2
+        echo "   → 去掉 --no-build 重新构建，或换 BUILD_DIR 指向已构建的目录。" >&2
+        exit 1
+    fi
+fi
+
 # 相对路径（含 lua 里的 dataset.sequence.root）按仓库根解析
 cd "$ROOT"
 echo "==> 回放配置: $CONFIG"
